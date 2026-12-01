@@ -9,9 +9,13 @@ Use the connected `logline_server_*` tools. The MCP client supplies a user's `lo
 
 ## Establish scope
 
+MCP clients supporting the Skills extension can discover this Skill and the integration Skill on the authenticated endpoint. Tool-only clients can read this Skill with `logline_server_get_skill_guide` with no arguments. To add logging to an application, use `skill://logline/SKILL.md` or call the guide tool with `{"skill":"logline"}`.
+
 1. Call `logline_server_projects` and select the immutable `projectId` matching the requested project. Follow `nextOffset` if needed. If multiple projects fit the description, ask which one. Do not substitute a similarly named project on denial. Authorization follows the current user's grants, not a project list captured when their token was issued.
 2. Set `query.projectIds` explicitly and constrain `range` to the requested interval. Start with `{ "last": "1h" }` if the user gives none; report that choice. Use `logline_server_selectors` for observed project/environment pairs and `logline_server_fields` for custom field names and types, including `tags.*` entries from the per-project tag dictionary. Tag equality (`{ "field": "tags.key", "op": "eq", "value": "..." }`) is index-accelerated for any key without prior declaration. Do not assume the application emits an exception signature or a release ID.
 3. Reuse the same query for rows, counts, buckets and examples. Pin absolute `start` and `end` (ISO timestamps with timezone) when comparing multiple calls so a moving window doesn't change your denominator. Use `columns` and small `limit`s for samples; rows are examples, not totals.
+
+Choose built-in columns such as `timestamp`, `level`, `message`, and `environment`, or specific paths such as `fields.tradeDate`. A bare `fields` is not a column path, and `logger` is not a built-in column. If the tool reports invalid positions such as `columns[1]`, replace or remove those entries before retrying. For a small sample of complete events, omit `columns`.
 
 ## Pick a path
 

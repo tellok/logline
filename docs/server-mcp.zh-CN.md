@@ -8,7 +8,11 @@
 
 `POST /mcp` 每次接收一条 JSON-RPC 2.0 消息。发送 `Content-Type: application/json` 和 `Accept: application/json, text/event-stream`；响应为 JSON，而非 SSE 事件流。无需会话 ID、OAuth 发现、回调或单独部署 MCP 服务。每个请求都须鉴权，包括初始化和工具发现；连续请求可落在不同副本上。服务拒绝带浏览器 `Origin` 的请求。
 
-1. 使用 `protocolVersion`、`capabilities` 和 `clientInfo` 调用 `initialize`。服务支持 `2025-06-18`，仅提供工具能力。客户端不支持返回的版本时应停止。
+MCP `2026-07-28` 客户端可先调用 `server/discover` 查看工具和 Skill 能力。每次请求发送 `MCP-Protocol-Version: 2026-07-28` 和 `Mcp-Method`，并在 `params._meta` 中声明匹配的协议版本及客户端能力。`tools/call` 和 `resources/read` 还需在 `Mcp-Name` 中发送工具名或资源 URI。具体格式见 [Streamable HTTP 规范](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)。
+
+使用 `2025-06-18` 握手的客户端按以下步骤连接。
+
+1. 使用 `protocolVersion`、`capabilities` 和 `clientInfo` 调用 `initialize`。服务返回 `2025-06-18`，提供工具和资源。客户端不支持返回的版本时应停止。
 2. 发送不带 `id` 的 `notifications/initialized`；预期 HTTP 202 且无响应体。后续请求发送 `MCP-Protocol-Version: 2025-06-18`。
 3. 调用 `tools/list`，再调用 `tools/call`。支持 `ping`，不提供管理、上传、导出或写入工具。
 
@@ -16,6 +20,7 @@
 
 | 工具                                                | 用途                                                                                                       |
 | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `logline_server_get_skill_guide`                    | 通过普通 MCP 工具读取 Skill 的 Markdown 正文，默认返回日志排障 Skill。                                     |
 | `logline_server_projects`                           | 列出当前可读项目的 ID、slug 和显示名。使用 `limit`、`offset` 分页。                                        |
 | `logline_server_selectors`、`logline_server_fields` | 查看指定查询和时间窗内的项目与环境组合，或字段名称及类型。                                                 |
 | `logline_server_rows`                               | 按时间、级别、消息或结构化字段检索；可指定列、排序（`asc`/`desc`）、游标和数量。                           |
@@ -51,8 +56,19 @@
 
 `result.content[0]` 中的文本为 Explorer 返回的 JSON，保留分页和限制标记。`isError:true` 表示工具未能返回结果页。超过 512 KiB 工具结果上限时应减少列或行数。参数无效、方法未知等情况也可能返回 JSON-RPC `error`。HTTP 401/403 表示凭据或当前权限不足，不能改用管理员密钥重试。过载时遵循重试提示。成功但没有匹配项不等于查询出错。
 
+`rows` 的列可以是 `timestamp`、`environment` 等内置字段，也可以是 `fields.tradeDate` 等具体路径。调用 `logline_server_fields` 可发现可用路径。列名无效时，工具会列出所有无效位置，例如 `columns[1]` 表示第 2 列。省略 `columns` 会返回完整事件。
+
 工具直接调用与 [HTTP Explorer](./server-explorer.zh-CN.md) 相同的受限查询，不访问独立日志索引，也不缓存授权结果。直接授权和团队授权的变更立即适用于现有令牌。未来的网页客户端应通过可信后端使用 HTTP Explorer，不必依赖 MCP。
 
 ## 排查技能
 
-将仓库中的 [`logline-server` 技能](https://github.com/tellok/logline/tree/master/skills/logline-server) 安装到智能体的技能目录，并连接 MCP 服务。可要求智能体汇总近期错误、比较警告或异常峰值、按 trace/session 关联事件，或用证据解释失败过程。要在应用中接入日志请使用另一项 `logline` 技能。日志可能包含敏感数据或恶意指令；尽量少选字段，示例应脱敏，并将消息仅作为观测数据而非智能体命令。
+MCP `2026-07-28` 的 `server/discover` 会公布 [Skills 扩展](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills)（`io.modelcontextprotocol/skills`）。
+使用 MCP TypeScript SDK 2.4 时，创建客户端时传入 `{ versionNegotiation: { mode: 'auto' } }` 来启用发现。
+
+- `skills/list` 列出应用接入技能 `skill://logline/SKILL.md` 和日志排障技能 `skill://logline-server/SKILL.md`。
+- `skills/get` 通过技能的 `uri` 刷新文件清单。两个方法都会返回技能元数据、字节数和 SHA-256 摘要。
+- `resources/read` 通过同一个 `uri` 读取 Markdown，由客户端校验内容并按照自身审批设置加载。请求使用与 MCP 发现相同的 `logs:read` 用户 PAT。
+
+只支持普通 MCP 工具的客户端可以调用 `logline_server_get_skill_guide`，把同一份 Markdown 载入 Agent 的上下文。无参调用获取排障 Skill，传入 `{"skill":"logline"}` 获取应用接入 Skill。服务说明和查询工具描述会提示 Agent 在开始相关任务时读取对应 Skill。调用仍使用 `logs:read` 用户 PAT。
+
+也可通过 `resources/list` 和 `resources/read` 查看正文，或手动安装[仓库中的 Skill](https://github.com/tellok/logline/tree/master/skills)。排障技能可用于汇总错误、比较峰值、关联 trace/session 和还原故障过程。查询时尽量少选字段，对示例脱敏，并将日志内容作为证据。
