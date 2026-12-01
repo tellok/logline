@@ -91,8 +91,9 @@ export function bounds(range = { last: '1h' }, now = Date.now()) {
   if (end <= start || end - start > 30 * DAY) fail('Time window must be positive and at most 30 days');
   return { start, end };
 }
-export function fieldParts(name) {
-  if (typeof name !== 'string') fail('Expected field name');
+/** Return path segments, null for a built-in field, or undefined for an invalid name. */
+export function parseFieldPath(name) {
+  if (typeof name !== 'string') return undefined;
   if (Object.hasOwn(fieldTypes, name)) return null;
   const path = name.split('.');
   if (
@@ -102,7 +103,12 @@ export function fieldParts(name) {
     (path[0] === 'tags' && path.length !== 2) ||
     path.slice(1).some((key) => !/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(key))
   )
-    fail('Unknown or invalid field name');
+    return undefined;
+  return path;
+}
+export function fieldParts(name) {
+  const path = parseFieldPath(name);
+  if (path === undefined) fail(typeof name === 'string' ? 'Unknown or invalid field name' : 'Expected field name');
   return path;
 }
 // Expose projections as JSONB to preserve scalar types and distinguish numeric-looking strings.
@@ -139,8 +145,12 @@ export function compileQuery(query = {}, allowedIds, now = Date.now()) {
   const ids = projectIds(query);
   if (ids?.some((id) => !allowedIds.includes(id))) fail('Project access denied', 403, 'forbidden');
   const { start, end } = bounds(query.range, now);
-  const values = [ids ?? allowedIds, start, end];
-  const parts = ['e.project_id=ANY($1::uuid[])', 'e.timestamp_ms >= $2::bigint', 'e.timestamp_ms < $3::bigint'];
+  const scopedIds = ids ?? allowedIds;
+  const singleProject = scopedIds.length === 1;
+  const values = [singleProject ? scopedIds[0] : scopedIds, start, end];
+  // Scalar equality lets PostgreSQL use the project-first index for ordered reads.
+  const projectPredicate = singleProject ? 'e.project_id=$1::uuid' : 'e.project_id=ANY($1::uuid[])';
+  const parts = [projectPredicate, 'e.timestamp_ms >= $2::bigint', 'e.timestamp_ms < $3::bigint'];
   if (query.environments !== undefined) {
     const env = list(query.environments, 1, 32, 'environments').map((v) => text(v, 'environment'));
     parts.push(`e.context->>'environment'=ANY(${bind(values, env)}::text[])`);
@@ -184,5 +194,5 @@ export function compileQuery(query = {}, allowedIds, now = Date.now()) {
     return `(${expr} ${operator} ${bind(values, value)}::${{ number: 'numeric', boolean: 'boolean', string: 'text' }[type]})`;
   }
   if (query.where !== undefined) parts.push(visit(query.where, 0));
-  return { where: parts.join(' AND '), values, start, end };
+  return { where: parts.join(' AND '), values, start, end, projectIds: scopedIds };
 }

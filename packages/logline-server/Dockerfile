@@ -12,6 +12,8 @@ ENV NODE_ENV=production PORT=4318
 COPY --from=dependencies --chown=node:node /app/node_modules ./node_modules
 COPY --from=dependencies --chown=node:node /app/packages/logline-server ./packages/logline-server
 COPY --chown=node:node packages/logline-server/src ./packages/logline-server/src
+COPY --chown=node:node skills/logline/SKILL.md ./skills/logline/SKILL.md
+COPY --chown=node:node skills/logline-server/SKILL.md ./skills/logline-server/SKILL.md
 USER node
 EXPOSE 4318
 CMD ["node", "packages/logline-server/src/server.mjs"]

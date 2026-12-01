@@ -10,6 +10,7 @@ import {
   list,
   object,
   operations,
+  parseFieldPath,
   uuid,
 } from './explorer-compiler.mjs';
 
@@ -70,9 +71,23 @@ async function decode(s, b) {
   if (p.fp !== fingerprint(s, b)) fail('Query or scope changed; restart the query', 409, 'cursor_mismatch');
   return p;
 }
+/** Report invalid projection positions without exposing caller-provided column names. */
+export class InvalidColumnPathError extends Error {
+  status = 400;
+  code = 'invalid_query';
+
+  constructor(positions) {
+    super(
+      `Invalid column selection at ${positions.join(', ')}. Use built-in fields such as timestamp or paths such as fields.tradeDate. Omit columns to return complete events.`,
+    );
+  }
+}
 export function columns(names) {
   if (names === undefined) return undefined;
-  list(names, 1, 24, 'columns').forEach(fieldParts);
+  const invalid = list(names, 1, 24, 'columns').flatMap((name, index) =>
+    parseFieldPath(name) === undefined ? [`columns[${index}]`] : [],
+  );
+  if (invalid.length) throw new InvalidColumnPathError(invalid);
   if (new Set(names).size !== names.length) fail('Duplicate column');
   // Overlapping parent/child paths duplicate nested values and increase response size.
   if (names.some((name) => names.some((parent) => name.startsWith(parent + '.')))) fail('Overlapping projected paths');
@@ -249,7 +264,7 @@ export async function metadata(s, b, fields) {
   // The ingest-time dictionary survives beyond the 200-event sample so live tag keys stay discoverable.
   const { rows: discovered } = await s.db.query(
     `SELECT tag_key FROM project_tag_keys WHERE project_id=ANY($1::uuid[])`,
-    [v[0]],
+    [q.projectIds],
   );
   for (const { tag_key } of discovered) {
     const name = `tags.${tag_key}`;

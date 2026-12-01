@@ -91,7 +91,9 @@ For terminal queries, use the [Logline Server CLI](./docs/cli.md) with a persona
 
 Create a project ingestion key in the admin API, then construct `https://<key>@<host>[/prefix]/<project-uuid>`. The DSN can only submit events to that project; it belongs to the project, not a member. A browser DSN is public: anyone who copies it can submit events. Use a separate key for your backend, and generate trusted audit events there. Browser uploads from any origin are accepted by default; set `LOGLINE_INGEST_ORIGINS` on the server to restrict them to exact origins. There is no implicit hosted endpoint, durable client queue, or upload of IndexedDB history. See the [reporting contract](./docs/reporting.md), [ingestion API](./docs/server-ingestion.md), [administration](./docs/server-admin.md), [Logs Explorer](./docs/server-explorer.md), [MCP tools](./docs/server-mcp.md), and [deployment and performance guide](./docs/server-operations.md).
 
-The MCP endpoint exposes read-only tools with the `logline_server_` prefix, such as `logline_server_rows`.
+The MCP endpoint exposes read-only tools such as `logline_server_rows`. Use `logline_server_fields` to discover column paths for projected results, or omit `columns` for complete events.
+Clients that support the MCP Skills extension can [discover and load the two bundled Skills](./docs/server-mcp.md#investigation-skill).
+Tool-only clients can load the same Skills through `logline_server_get_skill_guide`.
 
 ## Vite integration
 

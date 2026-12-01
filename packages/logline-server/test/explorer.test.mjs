@@ -112,7 +112,9 @@ test(
           false,
         );
         assert.ok(!fields.items.some((f) => f.name === 'service'));
-        await post('rows', { query, columns: ['service'] }, 400);
+        const invalid = await post('rows', { query, columns: ['timestamp', 'logger', 'fields'] }, 400);
+        assert.equal(invalid.error.code, 'invalid_query');
+        assert.match(invalid.error.message, /columns\[1\], columns\[2\]/);
         const duration = fields.items.find((f) => f.name === 'fields.duration');
         assert.deepEqual(duration.types, ['number', 'string']);
         assert.ok(duration.operators.includes('gte'));
@@ -127,6 +129,14 @@ test(
         assert.equal(rows.at(-1).eventId, 'a2');
         for (const row of rows) assert.deepEqual(Object.keys(row).sort(), [...projected].sort());
         await post('rows', { ...shape, sort: 'desc', cursor: page1.nextCursor }, 409);
+        const singleProject = { ...shape, query: { ...query, projectIds: [alpha] }, sort: 'desc' };
+        const latest = await post('rows', singleProject);
+        const older = await post('rows', { ...singleProject, cursor: latest.nextCursor });
+        assert.deepEqual(
+          [...latest.items, ...older.items].map((row) => row.eventId),
+          ['a2', 'a1'],
+        );
+        assert.equal(older.nextCursor, null);
         const narrow = {
           ...query,
           range: { start: new Date(time).toISOString(), end: new Date(time + 60000).toISOString() },
@@ -186,7 +196,9 @@ test(
           { group: ['checkout'], value: 2 },
           { group: ['search'], value: 1 },
         ]);
-        const fields = await post('fields', {});
+        const fields = await post('fields', {
+          query: { projectIds: [alpha], where: { field: 'message', op: 'eq', value: 'no matching events' } },
+        });
         const discovered = fields.items.find((f) => f.name === 'tags.experiment');
         assert.deepEqual(discovered.types, ['string']);
         assert.ok(discovered.operators.includes('eq'));

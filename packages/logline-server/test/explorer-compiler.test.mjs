@@ -21,15 +21,26 @@ test('every filter is nested below immutable project and half-open time predicat
   });
   assert.match(
     q.where,
-    /^e.project_id=ANY\(\$1::uuid\[\]\) AND e.timestamp_ms >= \$2::bigint AND e.timestamp_ms < \$3::bigint AND/,
+    /^e\.project_id=\$1::uuid AND e.timestamp_ms >= \$2::bigint AND e.timestamp_ms < \$3::bigint AND/,
   );
-  assert.deepEqual(q.values, [[allowed], now - 3600000, now, ['demo'], pattern, 'DEBUG', ['feature', 'enabled'], true]);
+  assert.deepEqual(q.values, [allowed, now - 3600000, now, ['demo'], pattern, 'DEBUG', ['feature', 'enabled'], true]);
+  assert.deepEqual(q.projectIds, [allowed]);
   assert.ok(!q.where.includes(pattern));
   assert.ok(!q.where.includes('feature'));
   assert.ok(q.where.includes(' OR '));
   assert.ok(q.where.includes('NOT '));
   assert.throws(() => compile({ projectIds: [allowed, other] }), { status: 403, code: 'forbidden' });
-  assert.deepEqual(compileQuery({}, []).values[0], []);
+});
+
+test('the project predicate follows the effective authorized scope', () => {
+  const explicit = compileQuery({ projectIds: [allowed, allowed] }, [allowed, other], now);
+  assert.deepEqual(explicit, compile({}));
+  for (const ids of [[], [allowed, other]]) {
+    const query = compileQuery({}, ids, now);
+    assert.match(query.where, /^e\.project_id=ANY\(\$1::uuid\[\]\) AND/);
+    assert.deepEqual(query.values, [ids, now - 3600000, now]);
+    assert.deepEqual(query.projectIds, ids);
+  }
 });
 
 test('time bounds require explicit zones, valid dates, exclusive end and bounded positive windows', () => {
