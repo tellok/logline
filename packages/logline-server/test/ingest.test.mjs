@@ -1,3 +1,4 @@
+import { waitFor } from './wait-for.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -121,9 +122,17 @@ test(
         upload(a, [event('e'), event('bad', { level: 'INVALID' })]),
         upload(b, [event('e')]),
       ]);
+      assert.equal(r1.status, 202);
+      assert.equal(r2.status, 202);
       assert.deepEqual(r1.body, { acceptedEventIds: ['e'], rejectedEventIds: ['bad'], retryableEventIds: [] });
       assert.deepEqual(r2.body.acceptedEventIds, ['e']);
-      assert.equal((await store.query('SELECT count(*)::int AS n FROM log_events')).rows[0].n, 1);
+      const waitForProjectCount = (count) =>
+        waitFor(
+          () => store.query('SELECT count(*)::int AS n FROM log_events WHERE project_id=$1', [projectId]),
+          (result) => result.rows[0].n === count,
+          `Expected ${count} distinct events for the project in the query store`,
+        );
+      await waitForProjectCount(1);
       const { key: replacement } = await admin('POST', `/projects/${projectId}/keys`, { name: 'Replacement' });
       assert.deepEqual((await upload(b, [event('e')], replacement)).body.acceptedEventIds, ['e']);
       assert.equal((await store.query('SELECT ingest_key_id FROM log_events')).rows[0].ingest_key_id, keyId);
@@ -132,7 +141,7 @@ test(
       } = await store.query('SELECT * FROM project_keys WHERE key_id=$1', [keyId]);
       assert.deepEqual(storedKey.secret_digest, digest(secret));
       assert.ok(!JSON.stringify(storedKey).includes(secret));
-      assert.equal((await store.query('SELECT events::int AS n FROM log_ingest_quota')).rows[0].n, 1);
+      assert.equal((await store.query('SELECT events::int AS n FROM log_intake_quota')).rows[0].n, 1);
       const oversized = await upload(b, [event('big', { message: 'a'.repeat(5000) })]);
       assert.equal(oversized.status, 429);
       const retry = await upload(
@@ -143,16 +152,15 @@ test(
       assert.ok(+retry.headers.get('retry-after') >= 1);
       assert.deepEqual(retry.body.acceptedEventIds, ['e']);
       assert.deepEqual(retry.body.retryableEventIds, ['1', '2', '3', '4', '5']);
-      assert.equal((await upload(a, [event('1'), event('2'), event('3')])).status, 200);
-      // Racing the minute boundary may reset the window. Check cross-replica conservation independently of wall clock.
-      assert.equal((await store.query('SELECT count(*)::int AS n FROM log_events')).rows[0].n, 4);
-      // A blocked storage transaction must time out WITHOUT an acknowledgment. A second project can still write.
+      assert.equal((await upload(a, [event('1'), event('2'), event('3')])).status, 202);
+      await waitForProjectCount(4);
+      // A blocked admission transaction times out without an acknowledgement. A second project can still write.
       const other = await admin('POST', '/projects', { displayName: 'Neighbor', slug: 'fixture_neighbor' });
       const { key: neighborKey } = await admin('POST', `/projects/${other.projectId}/keys`, { name: 'Neighbor' });
       const locker = await store.connect();
       try {
         await locker.query('BEGIN');
-        await locker.query('SELECT project_id FROM log_ingest_quota WHERE project_id=$1 FOR UPDATE', [projectId]);
+        await locker.query('SELECT project_id FROM log_intake_quota WHERE project_id=$1 FOR UPDATE', [projectId]);
         const [blocked, neighbor] = await Promise.all([
           upload(b, [event('e')]),
           upload(b, [event('e')], neighborKey, other.projectId),

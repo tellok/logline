@@ -74,6 +74,8 @@ const result = await withScope(async (scope) => {
 
 ## Upload to your own server
 
+The server returns HTTP 202 after durable raw receipt. Events become queryable after a background batch commits. [Ingestion protocol and capacity settings](./docs/server-ingestion.md)
+
 Install `logline-server-reporter@beta` alongside the matching `logline@beta` release. The reporter is optional: importing Logline alone sends nothing. Configure one reporter per destination using a project DSN. This example runs in a trusted application process:
 
 ```ts
@@ -86,6 +88,8 @@ const reporter = createLoglineServerReporter({
 });
 configureLogline({ plugins: [reporter] });
 ```
+
+Open the built-in Logs Explorer at `/ui/` on your Logline server to search events, chart volume by severity and inspect a single log. Default Compose serves the UI at `http://127.0.0.1:4318/ui/`. To accept public uploads and keep reads on a private listener, use the [split deployment examples](./docs/server-operations.md#separate-public-ingestion-from-management). Connect with a personal access token that has `logs:read` and access to the project. See the [browser walkthrough](./docs/server-explorer.md#use-the-web-ui).
 
 For terminal queries, use the [Logline Server CLI](./docs/cli.md) with a personal access token. `logline-server-cli log list` formats logs for reading by default, and `--raw` writes the original API response.
 

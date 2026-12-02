@@ -5,6 +5,8 @@ import type { ReportingEvent } from './snapshot';
 export interface ReportingSendContext {
   /** Aborted on timeout, expiry or disposal. Adapters should cancel their request. */
   readonly signal: AbortSignal;
+  /** Best-effort lifecycle drain. An HTTP adapter may use fetch keepalive when the payload fits. */
+  readonly keepalive?: boolean;
 }
 
 /** Partition every submitted ID exactly once; malformed results acknowledge nothing. */
@@ -36,6 +38,16 @@ export interface ReportingOptions {
   readonly transform?: (event: ReportingEvent) => ReportingEvent | undefined;
   readonly maxQueueEvents?: number;
   readonly maxQueueBytes?: number;
+  /** At capacity, discard the incoming event (default) or evict the oldest queued events. */
+  readonly overflowPolicy?: 'drop-newest' | 'drop-oldest';
+  /** Optional admission rate per second; initially allows a burst of this many events. */
+  readonly rateLimitPerSecond?: number;
+  /** Ignore identical sanitized content for this many milliseconds after admission. Zero disables deduplication. */
+  readonly dedupeWindowMs?: number;
+  /** Maximum distinct recent event fingerprints held for deduplication. Defaults to 256. */
+  readonly maxDedupeEntries?: number;
+  /** Attempt a bounded drain when the page is hidden or Node emits beforeExit. Defaults to true. */
+  readonly flushOnExit?: boolean;
   readonly maxBatchEvents?: number;
   readonly maxBatchBytes?: number;
   readonly flushIntervalMs?: number;
@@ -62,6 +74,9 @@ export interface ReportingMetrics {
   readonly retried: number;
   readonly rejected: number;
   readonly sampledOut: number;
+  readonly rateLimited: number;
+  readonly deduplicated: number;
+  /** Incoming or queued events dropped because of a queue or batch capacity limit. */
   readonly overflow: number;
   readonly expired: number;
   readonly discarded: number;

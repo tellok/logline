@@ -39,6 +39,16 @@ const { projectId } = await manage(old[1], '/projects', {
 const { secret } = await manage(old[0], `/users/${userId}/tokens`, { scopes: ['logs:read'] });
 const detail = (base, eventId) => call(base, '/api/v1/explorer/detail', secret, { projectId, eventId });
 assert.equal((await detail(old[1], 'marker')).status, 403);
+async function waitForVisible(base, id) {
+  const until = Date.now() + 30000;
+  let result;
+  do {
+    result = await detail(base, id);
+    if (result.status !== 404) return result;
+    await delay(50);
+  } while (Date.now() < until);
+  return result;
+}
 const grant = `/projects/${projectId}/members/${userId}`;
 await manage(old[0], grant, { permissions: ['logs:read'] }, 'PUT');
 const keyPath = `/projects/${projectId}/keys`;
@@ -49,7 +59,7 @@ const event = (id) => ({ id, timestamp: Date.now(), level: 'LOG', message: 'Synt
 const marker = event('marker');
 assert.deepEqual((await upload(old[0], marker)).body.acceptedEventIds, ['marker']);
 events.set('marker', marker);
-assert.equal((await detail(old[1], 'marker')).status, 200);
+assert.equal((await waitForVisible(old[1], 'marker')).status, 200);
 writeFileSync('/tmp/rolling-ready', 'ready');
 const statuses = {},
   queries = {},
@@ -63,10 +73,10 @@ while (!existsSync('/tmp/rolling-new-pods')) {
   if (q.status === 200) assert.equal(q.body.item.eventId, 'marker');
   else assert([0, 502, 503, 504].includes(q.status));
   statuses[r.status] = (statuses[r.status] ?? 0) + 1;
-  if (r.status === 200) {
+  if (r.status === 200 || r.status === 202) {
     assert.deepEqual(r.body.acceptedEventIds, [e.id]);
     events.set(e.id, e);
-  } else assert([0, 502, 503, 504].includes(r.status));
+  } else assert([0, 429, 502, 503, 504].includes(r.status));
   await delay(75);
 }
 const fresh = endpoints(readFileSync('/tmp/rolling-new-pods', 'utf8'));
@@ -74,7 +84,7 @@ assert.equal(fresh.length, 2);
 assert(attempts > 1 && events.size > 1);
 let i = 0;
 for (const e of events.values()) {
-  const r = await detail(fresh[i++ % 2], e.id);
+  const r = await waitForVisible(fresh[i++ % 2], e.id);
   assert.equal(r.body?.item?.eventId, e.id, 'Acknowledged record lost');
   assert.equal(r.body.item.ingestKeyId, keyId, 'Ingest credential attribution lost');
 }

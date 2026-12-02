@@ -1,12 +1,16 @@
-import { createServer } from 'node:http';
+import { allowsRequest, createListeners } from './http-listeners.mjs';
 import { ingestOrigins, ingestOriginHeaders } from './ingest-origin.mjs';
 import { bearer, requireAdmin, validProjectKey } from './auth.mjs';
 import { pathToFileURL } from 'node:url';
-import { createPool, migrate, prune } from './db.mjs';
-import { envelope, fault, ingest } from './ingest.mjs';
+import { createPool, prune } from './db.mjs';
+import { envelope, fault } from './ingest.mjs';
+import { migrateIntake, receive, intakeStats, pruneIntakeReceipts } from './intake.mjs';
+import { startConsumer } from './consumer.mjs';
+import { initializeAdmission } from './admission-catalog.mjs';
 import { handleAdmin } from './admin.mjs';
 import { handleExplorer } from './explorer.mjs';
 import { handleMcp } from './mcp.mjs';
+import { serveWebUi } from './web-ui.mjs';
 
 /** Read validated startup configuration; never fall back to a development credential. */
 export function configuration(env) {
@@ -18,6 +22,11 @@ export function configuration(env) {
   if (!env.DATABASE_URL || !['postgresql:', 'postgres:'].includes(new URL(env.DATABASE_URL).protocol))
     throw Error('DATABASE_URL is required');
   if (
+    env.INTAKE_DATABASE_URL !== undefined &&
+    !['postgresql:', 'postgres:'].includes(new URL(env.INTAKE_DATABASE_URL).protocol)
+  )
+    throw Error('Invalid INTAKE_DATABASE_URL');
+  if (
     !env.LOGLINE_ADMIN_TOKEN ||
     Buffer.byteLength(env.LOGLINE_ADMIN_TOKEN) < 32 ||
     /^(?:llpat|llpk)_/.test(env.LOGLINE_ADMIN_TOKEN) ||
@@ -26,13 +35,34 @@ export function configuration(env) {
   )
     throw Error('LOGLINE_ADMIN_TOKEN requires at least 32 printable non-space ASCII bytes');
   if (!['true', 'false'].includes(env.LOGLINE_MCP_ENABLED ?? 'true')) throw Error('Invalid LOGLINE_MCP_ENABLED');
+  const split = env.MANAGEMENT_PORT !== undefined;
+  if (split && !/^\d+$/.test(env.MANAGEMENT_PORT)) throw Error('Invalid MANAGEMENT_PORT');
+  if (!split && env.MANAGEMENT_HOST !== undefined) throw Error('MANAGEMENT_HOST requires MANAGEMENT_PORT');
+  for (const key of ['HOST', 'MANAGEMENT_HOST']) {
+    if (env[key] !== undefined && !env[key].trim()) throw Error(`Invalid ${key}`);
+  }
+  const queueOverflow = env.INTAKE_OVERFLOW_POLICY ?? 'accept-fitting';
+  if (!['accept-fitting', 'retry-batch'].includes(queueOverflow)) throw Error('Invalid INTAKE_OVERFLOW_POLICY');
+  const workerRetryMs = integer('WORKER_RETRY_MS', 250, 1, 60000);
   return {
     url: env.DATABASE_URL,
+    intakeUrl: env.INTAKE_DATABASE_URL ?? env.DATABASE_URL,
+    queueOverflow,
+    queueEvents: integer('INTAKE_MAX_EVENTS', 100000, 1, 1000000000),
+    queueBytes: integer('INTAKE_MAX_BYTES', 268435456, 65536, 1000000000000),
+    workerConcurrency: integer('WORKER_CONCURRENCY', 1, 1, 16),
+    workerBatchEvents: integer('WORKER_BATCH_EVENTS', 500, 1, 5000),
+    workerBatchBytes: integer('WORKER_BATCH_BYTES', 1048576, 65536, 8388608),
+    workerFlushMs: integer('WORKER_FLUSH_MS', 100, 1, 60000),
+    workerRetryMs,
+    workerRetryMaxMs: integer('WORKER_RETRY_MAX_MS', 10000, workerRetryMs, 300000),
     origins: ingestOrigins(env.LOGLINE_INGEST_ORIGINS),
     adminToken: env.LOGLINE_ADMIN_TOKEN,
     mcp: env.LOGLINE_MCP_ENABLED !== 'false',
     port: integer('PORT', 4318, 0, 65535),
     host: env.HOST ?? '0.0.0.0',
+    managementPort: split ? integer('MANAGEMENT_PORT', undefined, 0, 65535) : undefined,
+    managementHost: env.MANAGEMENT_HOST ?? '127.0.0.1',
     projectEvents: integer('PROJECT_EVENTS_PER_MINUTE', 60000, 1, 1000000000),
     projectBytes: integer('PROJECT_BYTES_PER_MINUTE', 67108864, 1, 1000000000000),
     ingestMax: integer('INGEST_CONCURRENCY', 12, 1, 128),
@@ -92,12 +122,23 @@ function observe(h, sec) {
     if (sec <= b) h.bins[i]++;
   });
 }
-function metrics(c, active, hist) {
+function metrics(c, active, hist, queue) {
   const lines = Object.entries(c).map(([k, v]) => `logline_${k}_total ${v}`);
   lines.push(
     `logline_ingest_in_flight ${active.ingest}`,
     `logline_query_in_flight ${active.query}`,
-    'logline_ingest_backlog 0',
+    `logline_ingest_backlog ${queue.pending}`,
+    `logline_ingest_backlog_bytes ${queue.bytes}`,
+    `logline_ingest_oldest_age_seconds ${queue.lagSeconds}`,
+    `logline_ingest_quarantined ${queue.quarantined}`,
+    `logline_worker_batches_total ${queue.batches}`,
+    `logline_worker_processed_total ${queue.processed}`,
+    `logline_worker_retries_total ${queue.retries}`,
+    `logline_worker_last_batch_events ${queue.lastBatchEvents}`,
+    `logline_worker_last_batch_bytes ${queue.lastBatchBytes}`,
+    `logline_worker_last_write_seconds ${queue.lastWriteMs / 1000}`,
+    `logline_inserted_events_total ${queue.inserted}`,
+    `logline_inserted_bytes_total ${queue.insertedBytes}`,
   );
   for (const [route, h] of Object.entries(hist)) {
     const name = 'logline_request_duration_seconds';
@@ -112,14 +153,13 @@ function metrics(c, active, hist) {
 /** Migrate shared storage and start a stateless replica. close() stops admission, drains HTTP, then closes all pools. */
 export async function startServer({ env = process.env, port, host } = {}) {
   const config = configuration(env),
-    writer = createPool(config.url, config.ingestMax, 'upload'),
+    intake = createPool(config.intakeUrl, config.ingestMax, 'upload'),
+    intakeOps = createPool(config.intakeUrl, 2, 'intake-ops'),
     reader = createPool(config.url, config.queryMax, 'query'),
     maint = createPool(config.url, 2, 'maintenance');
-  const pools = [writer, reader, maint],
+  const pools = [intake, intakeOps, reader, maint],
     endPools = () => Promise.all(pools.map((p) => p.end()));
   const counts = {
-    inserted_events: 0,
-    inserted_bytes: 0,
     accepted_events: 0,
     rejected_events: 0,
     retryable_events: 0,
@@ -130,12 +170,20 @@ export async function startServer({ env = process.env, port, host } = {}) {
   const active = { ingest: 0, query: 0 },
     hist = { ingest: histogram(), query: histogram() },
     byProject = new Map();
-  let stopping = false,
+  let starting = true,
+    stopping = false,
     retentionTimer,
-    readyCheck;
-  const server = createServer(
-    { requestTimeout: 15000, headersTimeout: 10000, keepAliveTimeout: 5000, maxHeaderSize: 16384 },
-    async (req, res) => {
+    worker;
+  const readyChecks = new Map();
+  const listeners = createListeners(
+    {
+      host: host ?? config.host,
+      port: port ?? config.port,
+      managementHost: config.managementHost,
+      managementPort: config.managementPort,
+      maxConnections: Math.max(256, 16 * (config.ingestMax + config.queryMax)),
+    },
+    async (req, res, plane) => {
       let lane,
         project,
         ids = 0;
@@ -162,13 +210,22 @@ export async function startServer({ env = process.env, port, host } = {}) {
       try {
         const url = new URL(req.url, 'http://logline.invalid'),
           path = url.pathname;
+        if (!allowsRequest(plane, req.method, path)) throw fault(404, 'not_found', 'Route not found.');
+        if (starting) throw fault(503, 'starting', 'Server is starting.');
         if (path === '/health' && req.method === 'GET') return send(200, { status: 'ok' });
         if (stopping) throw fault(503, 'draining', 'Server is draining.');
+        if (path === '/' || path === '/ui' || path.startsWith('/ui/')) {
+          await serveWebUi(url, req.method, send);
+          return;
+        }
         if (path === '/ready' && req.method === 'GET') {
-          readyCheck ??= maint.query('SELECT 1').finally(() => {
-            readyCheck = undefined;
-          });
-          await readyCheck;
+          const pool = plane === 'management' ? maint : intake;
+          if (!readyChecks.has(pool))
+            readyChecks.set(
+              pool,
+              pool.query('SELECT 1').finally(() => readyChecks.delete(pool)),
+            );
+          await readyChecks.get(pool);
           return send(200, { status: 'ready' });
         }
         if (path === '/api/v1/logs' && (req.method === 'POST' || req.method === 'OPTIONS')) {
@@ -184,7 +241,9 @@ export async function startServer({ env = process.env, port, host } = {}) {
         } else if (!/^llpat_[A-Za-z0-9_-]{43}$/.test(token))
           throw fault(401, 'unauthenticated', 'A valid PAT is required.');
         if (path === '/metrics' && req.method === 'GET') {
-          return send(200, metrics(counts, active, hist), { 'content-type': 'text/plain; version=0.0.4' });
+          return send(200, metrics(counts, active, hist, await intakeStats(intakeOps)), {
+            'content-type': 'text/plain; version=0.0.4',
+          });
         }
         if (path === '/mcp') {
           if (!config.mcp) throw fault(404, 'not_found', 'Route not found.');
@@ -206,21 +265,20 @@ export async function startServer({ env = process.env, port, host } = {}) {
             throw fault(503, 'project_busy', 'Project upload capacity exceeded.');
           project = id;
           byProject.set(id, (byProject.get(id) ?? 0) + 1);
-          const result = await ingest(writer, token, id, body, config),
+          const result = await receive(intake, token, id, body, config),
             response = result.body;
-          counts.inserted_events += result.inserted;
-          counts.inserted_bytes += result.bytes;
+          if (result.inserted) worker.wake(result.inserted, result.bytes);
           counts.accepted_events += response.acceptedEventIds.length;
           counts.rejected_events += response.rejectedEventIds.length;
           counts.retryable_events += response.retryableEventIds.length;
-          if (result.status === 429) counts.overloads++;
+          if (result.status === 429 || result.status === 503) counts.overloads++;
           return send(
             result.status,
             response,
             response.retryAfterMs ? { 'retry-after': String(Math.ceil(response.retryAfterMs / 1000)) } : {},
           );
         }
-        const ctx = { req, res, url, db: reader, body, send, token, adminToken: config.adminToken };
+        const ctx = { req, res, url, db: reader, intake, body, send, token, adminToken: config.adminToken };
         const result = path.startsWith('/api/v1/admin/')
           ? await handleAdmin(ctx)
           : path === '/mcp'
@@ -269,52 +327,64 @@ export async function startServer({ env = process.env, port, host } = {}) {
       }
     },
   );
-  server.maxConnections = Math.max(256, 16 * (config.ingestMax + config.queryMax));
+  let closing;
+  function close() {
+    if (!closing) {
+      stopping = true;
+      clearTimeout(retentionTimer);
+      closing = listeners
+        .close()
+        .finally(() => worker?.close())
+        .finally(endPools);
+    }
+    return closing;
+  }
   try {
-    await migrate(maint);
-    await new Promise((resolve, reject) =>
-      server.once('error', reject).listen(port ?? config.port, host ?? config.host, resolve),
-    );
+    await migrateIntake(intakeOps);
+    await initializeAdmission(intakeOps, maint, config.url);
+    worker = startConsumer(config);
+    await worker.ready;
+    await listeners.listen();
+    starting = false;
   } catch (error) {
-    await endPools();
+    await close();
     throw error;
   }
   const sweep = async () => {
     let delay = 60000;
     try {
-      const n = await prune(maint, config.days);
-      counts.retention_deleted += n;
-      if (n === 5000) delay = 1000;
+      const [events, receipts] = await Promise.allSettled([
+        prune(maint, config.days),
+        pruneIntakeReceipts(intakeOps, config.days, maint),
+      ]);
+      for (const result of [events, receipts]) {
+        if (result.status === 'rejected') counts.storage_errors++;
+        else if (result.value === 5000) delay = 1000;
+      }
+      if (events.status === 'fulfilled') counts.retention_deleted += events.value;
     } catch {
       counts.storage_errors++;
     }
     if (!stopping) retentionTimer = setTimeout(sweep, delay).unref();
   };
   retentionTimer = setTimeout(sweep, 1000).unref();
-  let closing;
-  return {
-    server,
-    close() {
-      closing ??= (async () => {
-        stopping = true;
-        clearTimeout(retentionTimer);
-        const force = setTimeout(() => server.closeAllConnections(), 15000).unref();
-        try {
-          await new Promise((resolve) => server.close(resolve));
-        } finally {
-          clearTimeout(force);
-          await endPools();
-        }
-      })();
-      return closing;
-    },
-  };
+  return { server: listeners.server, managementServer: listeners.managementServer, close };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const app = await startServer();
-    process.stdout.write(`logline: listening on port ${app.server.address().port}\n`);
+    if (app.managementServer) {
+      for (const [role, server] of [
+        ['ingestion', app.server],
+        ['management', app.managementServer],
+      ]) {
+        const { address, port, family } = server.address();
+        process.stdout.write(
+          `logline: ${role} listening on ${family === 'IPv6' ? '[' + address + ']' : address}:${port}\n`,
+        );
+      }
+    } else process.stdout.write(`logline: listening on port ${app.server.address().port}\n`);
     for (const signal of ['SIGTERM', 'SIGINT'])
       process.once(signal, () => {
         void app.close().catch(() => {

@@ -18,6 +18,8 @@ pnpm add logline@beta
 
 ## 上传到自托管服务
 
+服务返回 HTTP 202 表示原始事件已持久化；后台批次提交后即可查询。[上报协议与容量设置](./docs/server-ingestion.zh-CN.md)
+
 同时安装同一 beta 版本的 `logline@beta` 和 `logline-server-reporter@beta`。仅导入 Logline 不会发送网络请求。每个目的地单独创建 reporter，只需配置该项目的 DSN。以下示例运行在可信应用进程内：
 
 ```ts
@@ -30,6 +32,8 @@ const reporter = createLoglineServerReporter({
 });
 configureLogline({ plugins: [reporter] });
 ```
+
+启动 Logline 服务后，打开 `/ui/` 即可搜索事件、查看各日志级别的数量趋势，并检查单条日志。Compose 默认地址为 `http://127.0.0.1:4318/ui/`。需要公开上报且限制读取入口时，请参考[分端口部署示例](./docs/server-operations.zh-CN.md#分开公开上报入口和管理入口)。连接时使用具有 `logs:read` 范围且能读取目标项目的个人访问令牌。操作步骤见[网页使用指南](./docs/server-explorer.zh-CN.md#使用网页界面)。
 
 在终端中查询日志可使用 [Logline Server CLI](./docs/cli.zh-CN.md) 和个人访问令牌。`logline-server-cli log list` 默认输出便于阅读的日志，传入 `--raw` 可获取原始 API 响应。
 

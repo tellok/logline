@@ -1,4 +1,4 @@
--- A batch is acknowledged only after COMMIT. A single primary can serve many stateless replicas.
+-- Query rows become visible when a worker commits its batch to the final primary.
 CREATE TABLE IF NOT EXISTS log_events (
   project_id uuid NOT NULL REFERENCES projects(project_id),
   event_id text NOT NULL,
@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS project_tag_keys (
   PRIMARY KEY(project_id, tag_key)
 );
 
--- One counter per project, never one row per event or time window.
+-- Legacy direct-writer quotas are imported on first durable-intake startup.
 CREATE TABLE IF NOT EXISTS log_ingest_quota (
   project_id uuid PRIMARY KEY REFERENCES projects(project_id),
   window_start timestamptz NOT NULL,

@@ -22,6 +22,22 @@ export interface ReportingEvent {
   readonly tags?: ReportingFields;
 }
 
+/** Compare detached, sanitized content independently of delivery ID, capture time and property insertion order. */
+export function deduplicationKey(event: ReportingEvent): string {
+  const fields = Object.fromEntries(
+    Object.entries(event.fields ?? {}).filter(([key]) => !['epochMs', 'sequence', 'stableTimeMs'].includes(key)),
+  );
+  return JSON.stringify([event.level, event.message, fields, event.context, event.tags], (_key, value: unknown) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.keys(value)
+            .sort()
+            .map((key) => [key, Reflect.get(value, key)]),
+        )
+      : value,
+  );
+}
+
 // JS has no lazy bounded own-key iterator. Even for-in can materialize millions of names before its first iteration.
 // Probe a small schema instead. Callers opt into their own application field names with snapshotKeys.
 const standardKeys = [

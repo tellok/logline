@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto';
+import { transaction } from './db.mjs';
+import { publishKey } from './admission-catalog.mjs';
 import { bearer, digest, httpError, requireAdmin, validId } from './auth.mjs';
 
 const invalid = (message) => httpError(400, 'invalid_request', message);
@@ -205,7 +207,7 @@ async function tokens({ db, method, body, params }, userId, tokenId) {
 }
 
 /** Manage independent write-only credentials; never serialize the stored digest. */
-async function projectKeys({ db, method, body, params }, projectId, keyId) {
+async function projectKeys({ db, intake, method, body, params }, projectId, keyId) {
   if (method === 'GET' && !keyId) {
     await resource(db, 'projects', projectId);
     return [
@@ -217,18 +219,28 @@ async function projectKeys({ db, method, body, params }, projectId, keyId) {
   if (method === 'POST' && !keyId) {
     const label = name(object(body, ['name'], ['name']).name);
     const key = 'llpk_' + randomBytes(32).toString('base64url');
-    const metadata = await one(
-      db,
-      `INSERT INTO project_keys(project_id,name,secret_digest) VALUES ($1,$2,$3) RETURNING ${keyFields}`,
-      [projectId, label, digest(key)],
+    const metadata = await transaction(db, (client) =>
+      one(client, `INSERT INTO project_keys(project_id,name,secret_digest) VALUES ($1,$2,$3) RETURNING ${keyFields}`, [
+        projectId,
+        label,
+        digest(key),
+      ]),
     );
+    await publishKey(intake, projectId, metadata.keyId, digest(key));
     return [201, { ...metadata, key }];
   }
   if (method === 'DELETE' && keyId) {
-    await one(
-      db,
-      'UPDATE project_keys SET revoked_at=coalesce(revoked_at,now()) WHERE project_id=$1 AND key_id=$2 RETURNING key_id',
-      [projectId, checkId(keyId)],
+    const row = await one(db, 'SELECT secret_digest FROM project_keys WHERE project_id=$1 AND key_id=$2', [
+      projectId,
+      checkId(keyId),
+    ]);
+    await publishKey(intake, projectId, keyId, row.secret_digest, true);
+    await transaction(db, (client) =>
+      one(
+        client,
+        'UPDATE project_keys SET revoked_at=coalesce(revoked_at,now()) WHERE project_id=$1 AND key_id=$2 RETURNING key_id',
+        [projectId, checkId(keyId)],
+      ),
     );
     return [204];
   }
@@ -266,7 +278,7 @@ async function access({ db, method, params }, userId, projectId) {
 /** Handle /api/v1/admin requests. Returns false outside that prefix, otherwise sends JSON or 204.
  * The host parses bounded JSON and serializes thrown HTTP errors without internal SQL diagnostics.
  */
-export async function handleAdmin({ req, res, url, db, body, send, adminToken }) {
+export async function handleAdmin({ req, res, url, db, intake, body, send, adminToken }) {
   const prefix = '/api/v1/admin';
   if (url.pathname !== prefix && !url.pathname.startsWith(prefix + '/')) return false;
   requireAdmin(bearer(req), adminToken);
@@ -274,7 +286,7 @@ export async function handleAdmin({ req, res, url, db, body, send, adminToken })
   const [type, id, route, otherId] = parts;
   if (!resources.has(type) || parts.length > 4 || parts.some((p) => !p)) throw missing();
   if (id) checkId(id);
-  const ctx = { db, method: req.method, params: url.searchParams, body };
+  const ctx = { db, intake, method: req.method, params: url.searchParams, body };
   let result;
   try {
     if (!route) result = await entity(ctx, type, id);

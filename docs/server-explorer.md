@@ -1,8 +1,31 @@
-# Logs Explorer HTTP API
+# Logs Explorer
 
 [简体中文](./server-explorer.zh-CN.md) | [README](../README.md)
 
-All routes below are relative to `/api/v1/explorer`. Send `Authorization: Bearer <user PAT>` and `Content-Type: application/json` for JSON bodies. The PAT needs `logs:read`, **including for saved-view writes**. The API intersects the token's scope with the owner's current direct and team grants, in the same PostgreSQL snapshot as the query. Neither a project ingestion key nor the administrator credential can read logs. A UI can call these APIs through a trusted backend; never ship the administrator credential to a browser.
+## Use the Web UI
+
+Open `/ui/` on your Logline server. Default Compose serves it at `http://127.0.0.1:4318/ui/`. With split listeners, use the management origin (`http://127.0.0.1:4319/ui/` in the split Compose example). If your proxy mounts the server under a prefix such as `/telemetry/`, open `/telemetry/ui/`. The page and Explorer API use the same origin.
+
+To read project logs, use a personal access token (PAT) with the `logs:read` scope. The token owner also needs a direct or team read grant for the project. To provision a reader, an operator can use the [management API](./server-admin.md) from a trusted terminal:
+
+1. Create a reader with `POST /api/v1/admin/users` and a `displayName`. Keep the returned `userId`.
+2. Grant access with `PUT /api/v1/admin/projects/{projectId}/members/{userId}` and `{"permissions":["logs:read"]}`.
+3. Issue the reader's PAT with `POST /api/v1/admin/users/{userId}/tokens` and `{"scopes":["logs:read"]}`. Give the returned `secret` to the reader.
+
+The first visit opens **Demo workspace** with synthetic events. Select **Connect server** and enter your PAT to switch to project data. The tab keeps the token in memory until you reload or disconnect. Use HTTPS for remote connections.
+
+- Open **Display settings** in the sidebar to choose your time zone and one of 18 interface languages. Chinese is available in Simplified and Traditional scripts. By default the interface follows your browser language and displays events in your browser’s local time zone. An explicit choice is saved in this browser for this site and applies to both demo and connected workspaces. Exports keep the original timestamps.
+- Choose a project, environment, severity and time range. The volume chart counts matching events by level. Search for text such as `timeout` to match part of a message, ignoring case. Combine conditions with spaces, for example `level:warn tags.service:"checkout-api" fields.durationMs:>=500`. All conditions must match. For a custom field, quote a numeric-looking string such as `fields.orderId:"1002"` to distinguish it from a number.
+- Click **Search logs** beside the time range and choose a field under **Attributes**, such as `tags.service`. Click a value to apply it immediately, or check several values and choose **Apply**. For example, selecting `checkout-api` and `edge-gateway` returns either service. Add a second filter for another field to narrow those matches. Click an existing filter to edit its values, or use its remove button. To enter an unlisted value, type it and choose **Use**. In a mixed-type field, double quotes preserve a numeric-looking string such as `"007"`. Press Escape to discard a draft. Free-text search, severity and the other filters stay active. Use **Refresh logs** to pick up fields and values from newly ingested events.
+- Drag across **Log volume** in either direction to inspect a spike. Release to apply the highlighted interval in your display time zone to the chart and results, or press Escape to cancel. Drag again to narrow it further. The selected interval stays fixed when you refresh, export or reopen a saved view. Choose a time preset such as **Last hour** to return to a rolling window and use **Live** again.
+- Use **Logs** to page through matching events. Select a row to inspect its attributes and look up nearby events or others with the same trace or session in that project. Use **Columns** to choose fields for the table. When you select `level`, a compact indicator leads each row. Hover over it or use a screen reader to read the level name.
+- To see which services produced the matches, open an event that contains `tags.service`. Open the **⋯** menu beside the attribute and choose **Group by attribute**. In **Aggregates**, choose **View logs** beside a service to return to the table with that service added to the current search. For a field you want to compare across events instead, use **Add as column** in its attribute menu.
+- Turn on **Live** to rerun the newest-first query on its first page every five seconds. **Save view** stores the current filters, columns, ordering and grouping as a private server view. **Saved views** reopens it. Demo views last until the page reloads.
+- **Export** downloads the current query in CSV or JSON Lines, up to 1,000 records or 1 MiB. CSV uses the selected column order and writes `level` as text when selected. JSON Lines includes full events in the log table or aggregate values in the grouped table.
+
+## HTTP API
+
+All routes below are relative to `/api/v1/explorer`. Send `Authorization: Bearer <user PAT>` and `Content-Type: application/json` for JSON bodies. The PAT needs `logs:read`, **including for saved-view writes**. The API intersects the token's scope with the owner's current direct and team grants, in the same PostgreSQL snapshot as the query. Neither a project ingestion key nor the administrator credential can read logs.
 
 Use the [Logline Server CLI](./cli.md) to run these read queries from a terminal.
 
@@ -10,7 +33,7 @@ Use the [Logline Server CLI](./cli.md) to run these read queries from a terminal
 
 1. `GET /projects?limit=50&offset=0` returns `items: [{projectId,slug,displayName}]`. Select the immutable `projectId`, not the editable label or slug. Omit `query.projectIds` to search all currently readable projects. Explicit selections are all-or-nothing: even one inaccessible/unknown project returns 403.
 2. `POST /selectors` with `{query,limit?,offset?}` returns observed `{projectId,environment}` combinations in that scope and time range. `environment` can be null. `POST /fields` uses the same body and returns `{name,types,operators}`. Discovery examines up to 200 newest matching events and at most 512 field names, returning `sampled:true` if bounded. An unobserved field can still be queried. Built-in names are part of the public schema, not evidence of stored events.
-3. `POST /rows` with the following body; `items` are rows and `identities` are the corresponding `{projectId,eventId}` pairs, even when IDs are not projected. Without `columns` each item is the complete stored event plus its canonical project and event identity. Use `columns` in the given order for table layout (JSON object key order is not a presentation contract).
+3. `POST /rows` with the following body; `items` are rows and `identities` are the corresponding `{projectId,eventId}` pairs, even when IDs are not projected. Without `columns` each item is the complete stored event plus its canonical project and event identity. The `columns` array records the selected order independently of JSON object key order. The built-in log table displays a selected `level` first and keeps the other fields in order.
 
 ```json
 {
@@ -33,9 +56,17 @@ Use the [Logline Server CLI](./cli.md) to run these read queries from a terminal
 
 Rows return `{items,identities,range:{start,end},limited,nextCursor}`. Pass `cursor:nextCursor` with the same shape; stop at `null`. Ascending or descending time order (default newest first) breaks ties by project and event ID in the same direction. Row `limit` is 1–100 (default 50); select 1–24 distinct columns without overlapping parent/child paths. The signed cursor fixes a rolling window's first bounds, **not** a database snapshot across requests. Retention and newly committed rows can change later pages; refresh for a new search. Row and refresh cursors expire after 15 minutes without use. Changing the query, sort, projection, user or effective project set requires restarting. Never use cursors as permissions.
 
-All discovery lists and view lists use `limit` 1–100 (default 50) and `offset` 0–10,000. Responses include `limited` and `nextOffset` (null at the end or offset budget). Selectors/fields also return the evaluated `range`.
+Project, selector, field and saved-view lists use `limit` 1–100 (default 50) and `offset` 0–10,000. Responses include `limited` and `nextOffset` (null at the end or offset budget). Selectors/fields also return the evaluated `range`.
 
 Use `ingestKeyId` to filter, group or project by the ID of the key accepted by the server (a public UUID, not the credential). Older events without a recorded key return `null`. Details, full rows and raw JSONL exports overlay this server metadata on the original event. Only the top-level marker identifies the credential used; raw attributes such as `fields.ingestKeyId`, messages and environments are client-supplied, not proof of origin. A public browser key does not identify which client used it.
+
+### Discover attribute values
+
+`POST /values` accepts `{query,field,limit?}`. For example, send `{"query":{"range":{"last":"24h"},"environments":["production"]},"field":"tags.service","limit":10}`. The response includes `items: [{value,count}]`, `sampled`, `limited` and the evaluated `range`. The default and maximum limit are both 50, with a minimum of 1.
+
+The server takes the 500 most recent events, or all events if fewer, in the authorized project and time scope, then applies the environment and `where` conditions to those events. It counts eligible strings, numbers and booleans using their original JSON types. It skips nulls, missing values, objects, arrays, strings exceeding 1,024 UTF-8 bytes and numbers that cannot round-trip through a JavaScript number. Suggestions are sorted by count, with the most recent occurrence breaking ties. `sampled: true` means more than 500 events fell in scope. `limited: true` means the filtered sample contained more distinct eligible values than the requested limit.
+
+The Web UI leaves the attribute filter being edited out of the suggestions query. You can change to a different value or enter a value absent from the sample. Selecting a value filters the full query. Each filter is saved as an `or` of typed `eq` conditions on one field, including a single selected value. An `and` combines filters for different fields, submitted search conditions and severity. Reopening a saved view restores its editable filters. The UI supports up to 16 values per attribute, 16 combined conditions and 40 total filter nodes, including Boolean groups.
 
 ### Shared query language
 
@@ -95,7 +126,7 @@ The frontier uses the oldest active PostgreSQL transaction ID, not the greatest 
 }
 ```
 
-`name` ≤256 UTF-8 bytes, definition ≤16 KiB. Visualization modes: `rows`, `groups`, `series`; chart styles: `bar`, `line`, `area`. `private` is owner-only. To share, save a `visibility:"link"` definition with **explicit project IDs**; share only a UI URL containing the opaque `viewId`. To freeze a relative window, create a separate view with `query.range` replaced by the absolute `range` returned with the displayed results. Recipient must authenticate, and must still have read access to **every** referenced project. The API returns 404 rather than disclosing an inaccessible definition; list results hide it too. Execute the returned definition as the **current caller**. Private “all projects” definitions remain rolling in both project scope and time. Never put tokens, query text or log contents in URLs.
+`name` ≤256 UTF-8 bytes, definition ≤16 KiB. Visualization modes: `rows`, `groups`, `series`; chart styles: `bar`, `line`, `area`. `private` is owner-only. To share, save a `visibility:"link"` definition with **explicit project IDs** and give the recipient the opaque `viewId` to load via the API. To freeze a relative window, create a separate view with `query.range` replaced by the absolute `range` returned with the displayed results. Recipient must authenticate, and must still have read access to **every** referenced project. The API returns 404 rather than disclosing an inaccessible definition; list results hide it too. Execute the returned definition as the **current caller**. Private “all projects” definitions remain rolling in both project scope and time. Never put tokens, query text or log contents in URLs.
 
 If an older view references the removed built-in `service` field, its definition remains readable but the affected queries return 400. The owner should replace the definition using an available field. Filters are not removed automatically, as doing so could broaden the query.
 
@@ -104,5 +135,3 @@ If an older view references the removed built-in `service` field, its definition
 `POST /export` takes `{format:"csv"|"jsonl",mode?:"rows"|"groups",query,limit?,byteLimit?,columns?,...}`. Rows allow `sort`, groups allow `groupBy` and `metric`. Export is synchronous on the query pool. The response is JSON `{format,data,rowCount,byteCount,limited,limitReason,range}`; write the UTF-8 `data` string to a download. `limit` is 1–1,000 (default 100); `byteLimit` is 1–1,048,576 (default 262,144), counting CSV header and line terminators. `limitReason` is `rows`, `bytes`, or null. Never cut a record; a too-small limit can yield no rows. Execution budget exhaustion returns retryable 503, not a partial file.
 
 Raw JSONL defaults to full stored events. CSV defaults to `projectId,eventId,timestamp,level,message`; select ordered columns for either format. CSV quotes all cells, doubles embedded quotes, uses CRLF, and prefixes potentially executable spreadsheet strings with an apostrophe. Use JSONL for exact values. Group exports default to the grouping fields plus `value`; `columns` may select/reorder these. No export jobs or public downloads persist after the request.
-
-**UI boundary:** chart rendering, links/layout, browser sign-in, live sockets, dashboards, alerts and full trace waterfalls are not implemented. These HTTP interfaces, not MCP or direct database access, support browsing, query editing, saved views and downloads.

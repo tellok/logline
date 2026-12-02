@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createRequire } from 'node:module';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createLoglineServerReporter, createLoglineServerTransport } from 'logline-server-reporter';
 
 const key = `llpk_${'a'.repeat(40)}A-_`;
@@ -61,12 +63,50 @@ test('does not send an already cancelled batch', async () => {
   await assert.rejects(transport.send(batch, { signal: AbortSignal.abort() }), { name: 'AbortError' });
 });
 
-test('retains acknowledged IDs in a quota-limited batch', async () => {
+test('retains the ID partition on durable acceptance, quota exhaustion and intake backpressure', async () => {
+  for (const status of [202, 429, 503]) {
+    const transport = createLoglineServerTransport({
+      ...options,
+      fetch: async () => Response.json(partial, { status, headers: { 'Retry-After': '2' } }),
+    });
+    assert.deepEqual(await transport.send(batch, ctx), { ...partial, retryAfterMs: 2000 });
+  }
+});
+
+test('only requests keepalive for eligible lifecycle requests including UTF-8 envelope overhead', async () => {
+  const flags = [];
   const transport = createLoglineServerTransport({
     ...options,
-    fetch: async () => Response.json(partial, { status: 429, headers: { 'Retry-After': '2' } }),
+    fetch: async (_url, init) => {
+      flags.push(init.keepalive);
+      return Response.json(partial, { status: 202 });
+    },
   });
-  assert.deepEqual(await transport.send(batch, ctx), { ...partial, retryAfterMs: 2000 });
+  await transport.send(batch, ctx);
+  await transport.send(batch, { ...ctx, keepalive: true });
+  await transport.send([{ ...batch[0], message: '🚀'.repeat(16_384) }], { ...ctx, keepalive: true });
+  assert.deepEqual(flags, [false, true, false]);
+});
+
+test('an otherwise idle Node process drains a sparse batch before natural exit', async () => {
+  const source = `
+    import { createLoglineServerReporter } from 'logline-server-reporter';
+    const reporter = createLoglineServerReporter({
+      dsn: ${JSON.stringify(dsn)},
+      reporting: { flushIntervalMs: 60_000 },
+      fetch: async (_url, { body, keepalive }) => {
+        const { events } = JSON.parse(body);
+        console.log(JSON.stringify({ messages: events.map((event) => event.message), keepalive }));
+        return Response.json({ acceptedEventIds: events.map((event) => event.id), rejectedEventIds: [], retryableEventIds: [] }, { status: 202 });
+      },
+    });
+    reporter.onLog({ level: 'LOG', timestamp: { epochMs: 1, sequence: 0, stableTimeMs: 1 }, formattedArgs: ['last event'] });
+  `;
+  const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '--eval', source], {
+    cwd: new URL('..', import.meta.url),
+    timeout: 5000,
+  });
+  assert.deepEqual(JSON.parse(stdout), { messages: ['last event'], keepalive: true });
 });
 
 test('fails closed on an invalid acknowledgement; never treats HTTP success alone as delivery', async () => {

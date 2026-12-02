@@ -1,5 +1,6 @@
+# To separate ingestion and management, also load compose.split.yml.
 services:
-  db:
+  db: &postgres
     image: postgres:17-bookworm@sha256:837bed18782820fe967067cb5328b02b0d9992c1be9a37ee0c9c492cfc03af3b
     environment:
       POSTGRES_DB: logline
@@ -13,6 +14,10 @@ services:
       timeout: 3s
       retries: 12
     restart: unless-stopped
+  intake-db:
+    <<: *postgres
+    volumes:
+      - intake-data:/var/lib/postgresql/data
   server:
     image: ${LOGLINE_IMAGE:-logline-server:local}
     build:
@@ -20,9 +25,12 @@ services:
       dockerfile: packages/logline-server/Dockerfile
     depends_on:
       db:
+        condition: service_started
+      intake-db:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql://logline:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/logline
+      INTAKE_DATABASE_URL: postgresql://logline:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@intake-db:5432/logline
       LOGLINE_ADMIN_TOKEN: ${LOGLINE_ADMIN_TOKEN:?Generate a high-entropy admin bearer}
       LOGLINE_MCP_ENABLED: ${LOGLINE_MCP_ENABLED:-false}
       LOGLINE_INGEST_ORIGINS: ${LOGLINE_INGEST_ORIGINS:-}
@@ -33,6 +41,15 @@ services:
       RETENTION_DAYS: ${RETENTION_DAYS:-30}
       MAX_BODY_BYTES: ${MAX_BODY_BYTES:-1048576}
       MAX_BATCH_EVENTS: ${MAX_BATCH_EVENTS:-500}
+      INTAKE_MAX_EVENTS: ${INTAKE_MAX_EVENTS:-100000}
+      INTAKE_MAX_BYTES: ${INTAKE_MAX_BYTES:-268435456}
+      INTAKE_OVERFLOW_POLICY: ${INTAKE_OVERFLOW_POLICY:-accept-fitting}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+      WORKER_BATCH_EVENTS: ${WORKER_BATCH_EVENTS:-500}
+      WORKER_BATCH_BYTES: ${WORKER_BATCH_BYTES:-1048576}
+      WORKER_FLUSH_MS: ${WORKER_FLUSH_MS:-100}
+      WORKER_RETRY_MS: ${WORKER_RETRY_MS:-250}
+      WORKER_RETRY_MAX_MS: ${WORKER_RETRY_MAX_MS:-10000}
     ports:
       - '127.0.0.1:${LOGLINE_PORT:-4318}:4318'
     read_only: true
@@ -54,3 +71,4 @@ services:
     restart: unless-stopped
 volumes:
   data: {}
+  intake-data: {}

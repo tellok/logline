@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../kubernetes
+  - management-network.yaml
+configMapGenerator:
+  - name: logline-server-settings
+    behavior: merge
+    literals:
+      - MANAGEMENT_HOST=0.0.0.0
+      - MANAGEMENT_PORT=4319
+patches:
+  - target:
+      kind: Deployment
+      name: logline-server
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/ports/-
+        value: {name: management, containerPort: 4319}

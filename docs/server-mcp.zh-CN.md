@@ -2,7 +2,7 @@
 
 [English](./server-mcp.md)
 
-将 `logline-server` 作为远程 **Streamable HTTP** MCP 服务使用。在客户端配置 `https://<主机名>/mcp`，并通过其密钥管理功能向每次请求添加 `Authorization: Bearer <用户 PAT>`。除本机回环地址外应使用 HTTPS。令牌需要 `logs:read` 操作范围，令牌所属用户还需拥有相应项目的读取权限。项目上报密钥和部署管理员令牌均不可用于查询日志。授权读者可用 `ingestKeyId` 筛选实际使用的上报密钥 ID；它不包含密钥本体，历史记录可能为 `null`。不要在浏览器中连接、将凭据写入 URL 或作为工具参数传递。需要禁用时，在所有副本设置 `LOGLINE_MCP_ENABLED=false`。
+将 `logline-server` 作为远程 **Streamable HTTP** MCP 服务使用。在客户端配置 `https://<主机名>/mcp`，并通过其密钥管理功能向每次请求添加 `Authorization: Bearer <用户 PAT>`。除本机回环地址外应使用 HTTPS。令牌需要 `logs:read` 操作范围，令牌所属用户还需拥有相应项目的读取权限。项目上报密钥和部署管理员令牌均不可用于查询日志。授权读者可用 `ingestKeyId` 筛选实际使用的上报密钥 ID；它不包含密钥本体，历史记录可能为 `null`。不要在浏览器中连接、将凭据写入 URL 或作为工具参数传递。需要禁用时，在所有副本设置 `LOGLINE_MCP_ENABLED=false`。 分端口部署时，`/mcp` 位于私有管理入口。
 
 ## 连接步骤
 
@@ -58,7 +58,7 @@ MCP `2026-07-28` 客户端可先调用 `server/discover` 查看工具和 Skill �
 
 `rows` 的列可以是 `timestamp`、`environment` 等内置字段，也可以是 `fields.tradeDate` 等具体路径。调用 `logline_server_fields` 可发现可用路径。列名无效时，工具会列出所有无效位置，例如 `columns[1]` 表示第 2 列。省略 `columns` 会返回完整事件。
 
-工具直接调用与 [HTTP Explorer](./server-explorer.zh-CN.md) 相同的受限查询，不访问独立日志索引，也不缓存授权结果。直接授权和团队授权的变更立即适用于现有令牌。未来的网页客户端应通过可信后端使用 HTTP Explorer，不必依赖 MCP。
+工具直接调用与 [HTTP Explorer](./server-explorer.zh-CN.md) 相同的受限查询，不访问独立日志索引，也不缓存授权结果。直接授权和团队授权的变更立即适用于现有令牌。[内置网页界面](./server-explorer.zh-CN.md#使用网页界面)通过 HTTP Explorer 查询日志，关闭 MCP 后仍可使用。
 
 ## 排查技能
 

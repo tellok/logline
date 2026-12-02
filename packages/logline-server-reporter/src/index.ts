@@ -104,10 +104,11 @@ export function createLoglineServerTransport(options: LoglineServerOptions): Rep
   if (typeof request !== 'function') throw new TypeError('Expected a fetch implementation');
   return {
     name: 'logline-server',
-    async send(batch, { signal }) {
+    async send(batch, { signal, keepalive }) {
       signal.throwIfAborted();
       let response: Response;
       try {
+        const body = JSON.stringify({ projectId, events: batch });
         response = await request(endpoint, {
           method: 'POST',
           credentials: 'omit',
@@ -115,7 +116,9 @@ export function createLoglineServerTransport(options: LoglineServerOptions): Rep
           cache: 'no-store',
           signal,
           headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
-          body: JSON.stringify({ projectId, events: batch }),
+          body,
+          // The Fetch keepalive limit applies to the complete encoded envelope.
+          keepalive: Boolean(keepalive && new TextEncoder().encode(body).byteLength <= 65_536),
         });
       } catch {
         // A custom fetch implementation may include its request headers in the error.
@@ -123,15 +126,15 @@ export function createLoglineServerTransport(options: LoglineServerOptions): Rep
         throw new Error('Ingestion request failed');
       }
       const delay = retryAfter(response.headers.get('Retry-After'));
-      // Quota exhaustion can acknowledge already committed IDs while deferring only new ones.
-      if (response.ok || response.status === 429) {
+      // Quota and intake capacity can defer new IDs while acknowledging IDs already received durably.
+      if (response.ok || response.status === 429 || response.status === 503) {
         try {
           const result = await acknowledgement(response);
           return { ...result, retryAfterMs: Math.max(delay ?? 0, result.retryAfterMs ?? 0) };
         } catch {
           signal.throwIfAborted();
           if (response.ok) throw new Error('Invalid ingestion acknowledgement');
-          // A generic gateway 429 may have an HTML or empty response rather than a partition.
+          // A generic gateway can return an HTML or empty retryable response.
         }
       } else {
         // Ignore cleanup failures; a stream cancellation error can contain the upstream response body.

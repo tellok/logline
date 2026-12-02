@@ -16,11 +16,11 @@ jq -e --arg digest "$IMAGE_DIGEST" 'any(.manifests[]; .digest==$digest)' "$out/i
 pack() { tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=u=rwX,go=rX -C "$1" -cf - . | gzip -n > "$2"; }
 pack "$out/image" "$out/logline-server.oci.tar.gz"
 mkdir -p "$out/deployment/docs"
-cp -R deploy/kubernetes "$out/deployment/"
+cp -R deploy/kubernetes deploy/kubernetes-split "$out/deployment/"
 # Remove source-only build instructions; this bundle runs the registry image, pinned by digest.
 sed -e '/^    build:$/,+2d' -e "s|\${LOGLINE_IMAGE:-logline-server:local}|$image@$IMAGE_DIGEST|" compose.yml > "$out/deployment/compose.yml"
-sed -i "s|ghcr.io/tellok/logline-server:replace-with-release-tag|$image@$IMAGE_DIGEST|" "$out/deployment/kubernetes/server.yaml"
-cp .env.example "$out/deployment/"
+sed "s|ghcr.io/tellok/logline-server:replace-with-release-tag|$image@$IMAGE_DIGEST|" deploy/kubernetes/server.yaml > "$out/deployment/kubernetes/server.yaml"
+cp .env.example compose.split.yml "$out/deployment/"
 cp docs/server-*.md "$out/deployment/docs/"
 pack "$out/deployment" "$out/logline-server-deployment.tar.gz"
 (cd "$out" && sha256sum logline-server{.oci,-deployment}.tar.gz > logline-server.sha256)

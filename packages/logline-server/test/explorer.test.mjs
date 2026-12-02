@@ -1,11 +1,13 @@
+import { waitFor } from './wait-for.mjs';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import pg from 'pg';
+import { catalogPath, languages } from '../src/ui/languages.js';
 
 // Use the public HTTP API for fixtures as well as assertions. The only privileged DB
-// operations are schema isolation, seeding a legacy record, and intentionally delaying a query.
+// operations are fixture isolation, waiting for worker commits, seeding a legacy record, and delaying a query.
 test(
   'Explorer HTTP contracts against PostgreSQL',
   { skip: !process.env.TEST_DATABASE_URL, timeout: 60000 },
@@ -23,6 +25,56 @@ test(
         env: { DATABASE_URL: url.href, LOGLINE_ADMIN_TOKEN: adminToken },
         host: '127.0.0.1',
         port: 0,
+      });
+      await t.test('the public Web UI serves only bundled assets and preserves Explorer authentication', async () => {
+        const base = `http://127.0.0.1:${app.server.address().port}`;
+        const page = await fetch(base + '/');
+        assert.equal(page.status, 200);
+        assert.match(page.headers.get('content-type'), /^text\/html/);
+        assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
+        assert.equal(page.headers.get('referrer-policy'), 'no-referrer');
+        const html = await page.text();
+        assert.match(html, /src="(?:\.\/)?app\.js"/);
+        assert.equal(await (await fetch(base + '/ui/')).text(), html);
+        assert.equal(await (await fetch(base + '/ui/index.html')).text(), html);
+        for (const entry of ['/', '/ui']) {
+          const redirect = await fetch(base + entry + '?view=example', { redirect: 'manual' });
+          assert.equal(redirect.status, 308);
+          const external = new URL(redirect.headers.get('location'), base + '/prefix' + entry);
+          assert.equal(external.href, base + '/prefix/ui/?view=example');
+        }
+        for (const [name, type] of [
+          ['styles.css', 'text/css; charset=utf-8'],
+          ['app.js', 'text/javascript; charset=utf-8'],
+          ['preferences.js', 'text/javascript; charset=utf-8'],
+          ['static-i18n.js', 'text/javascript; charset=utf-8'],
+          ['languages.js', 'text/javascript; charset=utf-8'],
+          ...Object.keys(languages)
+            .filter((code) => catalogPath(code))
+            .map((code) => [catalogPath(code), 'text/javascript; charset=utf-8']),
+          ['demo.js', 'text/javascript; charset=utf-8'],
+          ['explorer-model.js', 'text/javascript; charset=utf-8'],
+          ['explorer-visuals.js', 'text/javascript; charset=utf-8'],
+          ['fonts/GitLabSans.woff2', 'font/woff2'],
+          ['fonts/LICENSE.txt', 'text/plain; charset=utf-8'],
+        ]) {
+          const url = base + '/ui/' + name;
+          const response = await fetch(url);
+          assert.equal(response.status, 200, name);
+          assert.equal(response.headers.get('content-type'), type);
+          const bytes = await response.arrayBuffer();
+          assert.ok(bytes.byteLength > 0);
+          const head = await fetch(url, { method: 'HEAD' });
+          assert.equal(head.status, 200);
+          assert.equal(head.headers.get('content-length'), String(bytes.byteLength));
+          assert.equal(await head.text(), '');
+        }
+        const wrongMethod = await fetch(base + '/ui/', { method: 'POST' });
+        assert.equal(wrongMethod.status, 405);
+        assert.equal(wrongMethod.headers.get('allow'), 'GET, HEAD');
+        assert.equal((await fetch(base + '/ui/server.mjs')).status, 404);
+        assert.equal((await fetch(base + '/api/v1/explorer/projects')).status, 401);
+        assert.equal((await fetch(base + '/api/v1/admin/projects')).status, 401);
       });
       const call = async (token, method, path, body, expected) => {
         const response = await fetch(`http://127.0.0.1:${app.server.address().port}/api/v1/${path}`, {
@@ -69,10 +121,20 @@ test(
         ...extra,
       });
       const upload = async (projectId, events) => {
-        const ack = await call(keys.get(projectId).key, 'POST', 'logs', { projectId, events });
+        const ack = await call(keys.get(projectId).key, 'POST', 'logs', { projectId, events }, 202);
         assert.deepEqual(
           ack.acceptedEventIds,
           events.map((e) => e.id),
+        );
+        // Fixtures include projects hidden from the Explorer reader and events outside its default time range.
+        await waitFor(
+          () =>
+            pool.query(
+              `SELECT COUNT(*)::int AS n FROM ${schema}.log_events WHERE project_id=$1 AND event_id=ANY($2::text[])`,
+              [projectId, ack.acceptedEventIds],
+            ),
+          (result) => result.rows[0].n === events.length,
+          'All uploaded fixtures should reach the query store',
         );
       };
       await upload(alpha, [
@@ -165,6 +227,102 @@ test(
         assert.deepEqual(empty.items, []);
         assert.equal(empty.limited, false);
         await post('rows', { query: { where: { field: 'message', op: 'regex', value: '(unsafe)+' } } }, 400);
+      });
+
+      await t.test('long-window pages, exports and field samples retain global tie order across projects', async () => {
+        const [first, second] = [alpha, beta].sort();
+        const day = 86400000;
+        const end = time - day;
+        const start = end - 30 * day;
+        const tie = end - day;
+        const range = { start: new Date(start).toISOString(), end: new Date(end).toISOString() };
+        const scope = { projectIds: [second, first], range };
+        const matching = [1, 90, 200, 201];
+        const eventId = (n) => 'tie-' + String(n).padStart(3, '0');
+        await upload(
+          first,
+          Array.from({ length: 202 }, (_, n) =>
+            entry(eventId(n), n, 'shared timestamp', {
+              timestamp: tie,
+              fields: {
+                matched: matching.includes(n),
+                ...(n === 198 && { lastSampled: true }),
+                ...(n === 199 && { outsideSample: true }),
+              },
+            }),
+          ),
+        );
+        function other(id, timestamp, fields = {}) {
+          return entry(id, 1, 'selected', { timestamp, fields: { matched: true, ...fields } });
+        }
+        await upload(second, [
+          other('lower-bound', start),
+          { ...other('no-environment', start + 1, { matched: false }), context: {} },
+          other(eventId(1), tie),
+          other('newest', tie + 1, { newestField: 1 }),
+          other('upper-bound', end),
+        ]);
+        await upload(hidden, [other('private', tie + 2, { privateField: 1 })]);
+
+        const fields = await post('fields', { query: scope, limit: 100 });
+        const names = new Set(fields.items.map((field) => field.name));
+        assert.equal(fields.sampled, true);
+        assert.ok(names.has('fields.lastSampled') && names.has('fields.newestField'));
+        assert.ok(!names.has('fields.outsideSample') && !names.has('fields.privateField'));
+
+        const selectors = [
+          { projectId: first, environment: 'sample' },
+          { projectId: second, environment: 'sample' },
+          { projectId: second, environment: null },
+        ];
+        assert.deepEqual((await post('selectors', { query: scope, limit: 10 })).items, selectors);
+        assert.deepEqual((await post('selectors', { query: scope, limit: 2, offset: 1 })).items, selectors.slice(1));
+
+        const query = { ...scope, environments: ['sample'], where: { field: 'fields.matched', op: 'eq', value: true } };
+        const ascending = [
+          { projectId: second, eventId: 'lower-bound' },
+          ...matching.map((n) => ({ projectId: first, eventId: eventId(n) })),
+          { projectId: second, eventId: eventId(1) },
+          { projectId: second, eventId: 'newest' },
+        ];
+        async function verifyPages(query, ascending, pageSize) {
+          for (const sort of ['asc', 'desc']) {
+            const columns = ['projectId', 'eventId'];
+            const shape = { query, columns, sort };
+            const expected = sort === 'asc' ? ascending : [...ascending].reverse();
+            const seen = [];
+            let cursor;
+            do {
+              const page = await post('rows', { ...shape, limit: pageSize, cursor });
+              assert.deepEqual(page.items, page.identities);
+              seen.push(...page.items);
+              assert.ok(seen.length <= expected.length);
+              cursor = page.nextCursor;
+            } while (cursor);
+            assert.deepEqual(seen, expected);
+            const exported = await post('export', { ...shape, format: 'jsonl', limit: expected.length });
+            assert.deepEqual(
+              exported.data
+                .trimEnd()
+                .split('\n')
+                .map((line) => JSON.parse(line)),
+              expected,
+            );
+          }
+        }
+        await verifyPages(query, ascending, 2);
+        // With 51 rows per page, the ascending fourth page ends at the final tied key of the first project.
+        await verifyPages(
+          scope,
+          [
+            { projectId: second, eventId: 'lower-bound' },
+            { projectId: second, eventId: 'no-environment' },
+            ...Array.from({ length: 202 }, (_, n) => ({ projectId: first, eventId: eventId(n) })),
+            { projectId: second, eventId: eventId(1) },
+            { projectId: second, eventId: 'newest' },
+          ],
+          51,
+        );
       });
 
       await t.test('tags filter, group, project and surface through field discovery', async () => {

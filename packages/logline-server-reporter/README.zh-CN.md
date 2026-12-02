@@ -19,4 +19,4 @@ DSN 格式为 `https://<project-key>@host[/prefix]/<project-uuid>`。项目密�
 
 项目密钥只能上报，不能读取日志。浏览器中使用的 DSN 对访问者可见，不能证明日志可信。不要输出 DSN；将后端密钥保存在可信配置中。轮换时先签发新密钥并替换 reporter，再撤销旧密钥。
 
-只需传输层时使用 `createLoglineServerTransport(options)`。快捷工厂的 `reporting` 接受除 `transport` 之外的通用上报配置，队列有界且只存于内存。成功响应必须逐 ID 确认；配额耗尽时保留可解析的部分确认。网络错误、超时、HTTP 408/425/429 及 5xx 响应可在上限内重试；其他 HTTP 失败会拒绝该批。请让批量大小、字节数适配服务端上限，并为外层 JSON 预留空间。不会读取或补传 IndexedDB 历史日志。参阅[上报指南](https://github.com/tellok/logline/blob/master/docs/reporting.zh-CN.md)及[运维指南](https://github.com/tellok/logline/blob/master/docs/server-operations.zh-CN.md)。
+只需传输层时使用 `createLoglineServerTransport(options)`。快捷工厂的 `reporting` 接受除 `transport` 之外的通用上报配置，队列有界且只存于内存。有效的 HTTP 202 响应按 ID 确认持久接收，处理与查询可见性由后台异步完成。上传包也会保留 429 和 503 响应中的分项确认，并在可重试失败时遵循 Retry-After。页面隐藏或 Node 自然退出时，插件会尝试发送待处理的批次。生命周期触发的请求在完整 UTF-8 请求体不超过 64 KiB 时可启用浏览器 keepalive。网络错误、超时、HTTP 408/425/429 及 5xx 响应可在上限内重试；其他 HTTP 失败会拒绝该批。请让批量大小、字节数适配服务端上限，并为外层 JSON 预留空间。不会读取或补传 IndexedDB 历史日志。参阅[上报指南](https://github.com/tellok/logline/blob/master/docs/reporting.zh-CN.md)及[运维指南](https://github.com/tellok/logline/blob/master/docs/server-operations.zh-CN.md)。

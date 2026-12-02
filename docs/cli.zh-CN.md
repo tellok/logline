@@ -2,7 +2,7 @@
 
 [English](./cli.md) | [README](../README.zh-CN.md)
 
-`logline-server-cli` 命令通过 [Explorer API](./server-explorer.zh-CN.md) 查询自托管 Logline 服务。使用 Node.js 22.12 或以上版本，并准备具备 `logs:read` 权限的[个人访问令牌](./server-admin.zh-CN.md)。服务端根据令牌持有人当前的项目授权返回日志。
+`logline-server-cli` 命令通过 [Explorer API](./server-explorer.zh-CN.md) 查询自托管 Logline 服务。使用 Node.js 22.12 或以上版本，并准备具备 `logs:read` 权限的[个人访问令牌](./server-admin.zh-CN.md)。服务端根据令牌持有人当前的项目授权返回日志。 分端口部署时，将 `LOGLINE_URL` 设为私有管理入口地址。
 
 ## 连接与查询
 

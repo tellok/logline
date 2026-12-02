@@ -1,5 +1,6 @@
 import { MAX_TIMER, normalize, validateResult } from './policy';
-import { createSnapshot, type ReportingEvent } from './snapshot';
+import { watchExit } from './lifecycle';
+import { createSnapshot, deduplicationKey, type ReportingEvent } from './snapshot';
 import type { ReportingFlushResult, ReportingLoggingPlugin, ReportingMetrics, ReportingOptions } from './types';
 
 export type { ReportingEvent, ReportingJsonValue } from './snapshot';
@@ -37,6 +38,7 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     globalThis.crypto?.randomUUID?.() ??
     `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
   const entries = new Map<number, Entry>();
+  const recent = new Map<string, number>();
   const flushes = new Set<Flush>();
   const requests = new Map<AbortController, { timer: Timer; complete(result: unknown, failure?: string): void }>();
   const totals = {
@@ -44,6 +46,8 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     retried: 0,
     rejected: 0,
     sampledOut: 0,
+    rateLimited: 0,
+    deduplicated: 0,
     overflow: 0,
     expired: 0,
     discarded: 0,
@@ -52,6 +56,7 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
   let seq = 0,
     bytes = 0,
     inFlight = 0,
+    inFlightBytes = 0,
     freshCount = 0,
     freshBytes = 0;
   let timer: Timer | undefined,
@@ -63,6 +68,11 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     inCallback = false,
     statusPending = false;
   let lastFailure: string | undefined;
+  let lifecycle: ReturnType<typeof watchExit>;
+  let exitCutoff = 0;
+  const rate = config.rateLimitPerSecond;
+  let credit = (rate ?? 0) * 1000;
+  let refill = Date.now();
   const getMetrics = (): ReportingMetrics => ({
     ...totals,
     queued: entries.size - inFlight,
@@ -107,11 +117,16 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
       },
       Math.min(MAX_TIMER, Math.max(0, at - Date.now())),
     );
+    // Let an otherwise idle Node process reach beforeExit and immediately attempt the final batch.
+    if (lifecycle?.node && typeof timer === 'object') timer.unref();
   }
-  function settle(entry: Entry, outcome: Outcome) {
+  function settle(entry: Entry, outcome: Outcome | 'overflow') {
     entries.delete(entry.seq);
     bytes -= entry.bytes;
-    if (entry.sending) inFlight--;
+    if (entry.sending) {
+      inFlight--;
+      inFlightBytes -= entry.bytes;
+    }
     if (!entry.attempts) {
       freshCount--;
       freshBytes -= entry.bytes;
@@ -119,8 +134,15 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     totals[outcome]++;
     for (const flush of flushes) {
       if (entry.seq > flush.cutoff) continue;
-      flush.counts[outcome]++;
+      flush.counts[outcome === 'overflow' ? 'discarded' : outcome]++;
       if (--flush.counts.remaining === 0) flush.finish(false);
+    }
+    if (!entries.size) {
+      lifecycle?.stop();
+      lifecycle = undefined;
+      clearTimeout(timer);
+      timer = undefined;
+      scheduled = Infinity;
     }
   }
   function retry(entry: Entry, now: number) {
@@ -130,6 +152,7 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     entry.ready = now + Math.ceil(cap * (0.5 + 0.5 * Math.random()));
     entry.sending = false;
     inFlight--;
+    inFlightBytes -= entry.bytes;
   }
   // A non-cooperative adapter may retain its promise after abort. The listener holds
   // only a request key, never the timed-out batch or its completion closure.
@@ -152,6 +175,7 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
       }
       entry.sending = true;
       inFlight++;
+      inFlightBytes += entry.bytes;
     }
     function complete(result: unknown, failure?: string) {
       // Aborted/late completions must never acknowledge a later attempt.
@@ -182,7 +206,7 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
         else retry(entry, time);
       }
       notify();
-      wake(time);
+      if (entries.size) wake(time);
     }
     requests.set(controller, {
       complete,
@@ -197,7 +221,12 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     try {
       inCallback = true;
       watch(
-        Promise.resolve(config.transport.send(Object.freeze(batch.map((e) => e.event)), { signal: controller.signal })),
+        Promise.resolve(
+          config.transport.send(Object.freeze(batch.map((e) => e.event)), {
+            signal: controller.signal,
+            keepalive: batch.some((entry) => entry.seq <= exitCutoff),
+          }),
+        ),
         controller,
       );
     } catch {
@@ -212,7 +241,7 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     const now = Date.now();
     let next = Infinity,
       pendingBytes = 0,
-      flushCutoff = 0;
+      flushCutoff = exitCutoff;
     for (const flush of flushes) flushCutoff = Math.max(flushCutoff, flush.cutoff);
     const fresh: Entry[] = [],
       retries: Entry[] = [];
@@ -276,6 +305,29 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     if (entries.size) wake(next);
     notify();
   }
+
+  function drainOnExit() {
+    if (disposed || paused || !entries.size) return;
+    exitCutoff = seq;
+    if (inCallback) wake(Date.now());
+    else pump(); // A browser can freeze the page as soon as the handler returns.
+  }
+
+  function makeRoom(size: number) {
+    if (
+      size + 2 > config.maxBatchBytes ||
+      inFlightBytes + size > config.maxQueueBytes ||
+      inFlight >= config.maxQueueEvents
+    )
+      return false;
+    if (entries.size < config.maxQueueEvents && bytes + size <= config.maxQueueBytes) return true;
+    if (config.overflowPolicy === 'drop-newest') return false;
+    for (const entry of entries.values()) {
+      if (!entry.sending) settle(entry, 'overflow');
+      if (entries.size < config.maxQueueEvents && bytes + size <= config.maxQueueBytes) return true;
+    }
+    return false;
+  }
   return {
     name: `reporting:${config.transport.name}`,
     getMetrics,
@@ -283,12 +335,28 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
       if (disposed || inCallback) return;
       inCallback = true;
       try {
-        const rate = config.levelSampleRates[record.level] ?? config.sampleRate;
-        if ((config.filter && !config.filter(record)) || rate === 0 || (rate < 1 && Math.random() >= rate)) {
+        const sampling = config.levelSampleRates[record.level] ?? config.sampleRate;
+        if (
+          (config.filter && !config.filter(record)) ||
+          sampling === 0 ||
+          (sampling < 1 && Math.random() >= sampling)
+        ) {
           totals.sampledOut++;
           return;
         }
-        if (entries.size >= config.maxQueueEvents || bytes >= config.maxQueueBytes) {
+        const now = Date.now();
+        if (rate !== undefined) {
+          credit = Math.min(rate * 1000, credit + Math.max(0, now - refill) * rate);
+          refill = Math.max(now, refill);
+          if (credit < 1000) {
+            totals.rateLimited++;
+            return;
+          }
+        }
+        if (
+          config.overflowPolicy === 'drop-newest' &&
+          (entries.size >= config.maxQueueEvents || bytes >= config.maxQueueBytes)
+        ) {
           totals.overflow++;
           return;
         }
@@ -305,16 +373,30 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
           totals.discarded++;
           return;
         }
-        if (snapshot.bytes + 2 > config.maxBatchBytes || snapshot.bytes + bytes > config.maxQueueBytes) {
+        const fingerprint = config.dedupeWindowMs ? deduplicationKey(snapshot.event) : undefined;
+        if (fingerprint !== undefined && (recent.get(fingerprint) ?? -Infinity) > now) {
+          totals.deduplicated++;
+          return;
+        }
+        if (!makeRoom(snapshot.bytes)) {
           totals.overflow++;
           return;
         }
-        const now = Date.now();
+        if (fingerprint !== undefined) {
+          recent.delete(fingerprint);
+          if (recent.size >= config.maxDedupeEntries) {
+            const oldest = recent.keys().next();
+            if (!oldest.done) recent.delete(oldest.value);
+          }
+          recent.set(fingerprint, now + config.dedupeWindowMs);
+        }
+        if (rate !== undefined) credit -= 1000;
         seq = id;
         entries.set(id, { ...snapshot, seq: id, created: now, ready: now, attempts: 0, sending: false });
         freshCount++;
         freshBytes += snapshot.bytes;
         bytes += snapshot.bytes;
+        if (config.flushOnExit && !lifecycle) lifecycle = watchExit(drainOnExit);
         const wait =
           freshCount >= config.maxBatchEvents || freshBytes + freshCount + 1 >= config.maxBatchBytes
             ? 0
@@ -373,6 +455,7 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
         controller.abort();
       }
       requests.clear();
+      recent.clear();
       for (const entry of entries.values()) settle(entry, 'discarded');
     },
   };
