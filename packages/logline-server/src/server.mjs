@@ -1,16 +1,20 @@
+import { gunzip as gunzipCallback } from 'node:zlib';
+import { promisify } from 'node:util';
 import { allowsRequest, createListeners } from './http-listeners.mjs';
 import { ingestOrigins, ingestOriginHeaders } from './ingest-origin.mjs';
 import { bearer, requireAdmin, validProjectKey } from './auth.mjs';
 import { pathToFileURL } from 'node:url';
 import { createPool, prune } from './db.mjs';
 import { envelope, fault } from './ingest.mjs';
-import { migrateIntake, receive, intakeStats, pruneIntakeReceipts } from './intake.mjs';
+import { createIntakeAdmission, migrateIntake, intakeStats, pruneIntakeReceipts } from './intake.mjs';
 import { startConsumer } from './consumer.mjs';
 import { initializeAdmission } from './admission-catalog.mjs';
 import { handleAdmin } from './admin.mjs';
 import { handleExplorer } from './explorer.mjs';
 import { handleMcp } from './mcp.mjs';
 import { serveWebUi } from './web-ui.mjs';
+
+const gunzip = promisify(gunzipCallback);
 
 /** Read validated startup configuration; never fall back to a development credential. */
 export function configuration(env) {
@@ -50,7 +54,7 @@ export function configuration(env) {
     queueOverflow,
     queueEvents: integer('INTAKE_MAX_EVENTS', 100000, 1, 1000000000),
     queueBytes: integer('INTAKE_MAX_BYTES', 268435456, 65536, 1000000000000),
-    workerConcurrency: integer('WORKER_CONCURRENCY', 1, 1, 16),
+    workerConcurrency: integer('WORKER_CONCURRENCY', 3, 1, 16),
     workerBatchEvents: integer('WORKER_BATCH_EVENTS', 500, 1, 5000),
     workerBatchBytes: integer('WORKER_BATCH_BYTES', 1048576, 65536, 8388608),
     workerFlushMs: integer('WORKER_FLUSH_MS', 100, 1, 60000),
@@ -73,12 +77,13 @@ export function configuration(env) {
   };
 }
 
-/** Bound streaming and declared bodies alike. A short absolute deadline includes slow uploads. */
-async function readBody(req, limit) {
+/** Bound streaming, gzipped, and declared bodies alike. A short absolute deadline includes slow uploads. */
+async function readBody(req, limit, withWireSize = false) {
   if (Number(req.headers['content-length']) > limit) throw fault(413, 'body_limit', 'Request body too large.');
-  if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity')
-    throw fault(415, 'encoding', 'Compressed input is not supported.');
-  if (!req.headers['transfer-encoding'] && !Number(req.headers['content-length'])) return undefined;
+  const encoding = (req.headers['content-encoding'] ?? 'identity').trim().toLowerCase();
+  if (encoding !== 'identity' && encoding !== 'gzip') throw fault(415, 'encoding', 'Unsupported content encoding.');
+  if (!req.headers['transfer-encoding'] && !Number(req.headers['content-length']))
+    return withWireSize ? { parsed: undefined, wireBytes: 0 } : undefined;
   if ((req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase() !== 'application/json')
     throw fault(415, 'content_type', 'Expected application/json.');
   const raw = await new Promise((resolve, reject) => {
@@ -106,11 +111,22 @@ async function readBody(req, limit) {
     const timer = setTimeout(() => finish(fault(408, 'timeout', 'Upload deadline exceeded.')), 10000);
     req.on('data', data).once('aborted', aborted).once('end', end).once('error', failed);
   });
+  let payload = raw;
+  if (encoding === 'gzip') {
+    try {
+      payload = await gunzip(raw, { maxOutputLength: limit });
+    } catch (error) {
+      if (error?.code === 'ERR_BUFFER_TOO_LARGE') throw fault(413, 'body_limit', 'Request body too large.');
+      throw fault(400, 'invalid_encoding', 'Invalid gzip payload.');
+    }
+  }
+  let parsed;
   try {
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
+    parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload));
   } catch {
     throw fault(400, 'invalid_json', 'Invalid UTF-8 JSON.');
   }
+  return withWireSize ? { parsed, wireBytes: payload.byteLength } : parsed;
 }
 
 const buckets = [0.005, 0.025, 0.1, 0.25, 1, 3, 10, Infinity];
@@ -169,7 +185,8 @@ export async function startServer({ env = process.env, port, host } = {}) {
   };
   const active = { ingest: 0, query: 0 },
     hist = { ingest: histogram(), query: histogram() },
-    byProject = new Map();
+    byProject = new Map(),
+    admitUpload = createIntakeAdmission(intake, config);
   let starting = true,
     stopping = false,
     retentionTimer,
@@ -255,9 +272,10 @@ export async function startServer({ env = process.env, port, host } = {}) {
           throw fault(503, 'overload', 'Request capacity exceeded.');
         lane = which;
         active[lane]++;
-        const body = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)
-          ? await readBody(req, config.maxBytes)
+        const bodyInfo = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)
+          ? await readBody(req, config.maxBytes, upload)
           : undefined;
+        const body = upload ? bodyInfo?.parsed : bodyInfo;
         if (upload) {
           const id = envelope(body, config.maxEvents);
           ids = body.events.length;
@@ -265,7 +283,7 @@ export async function startServer({ env = process.env, port, host } = {}) {
             throw fault(503, 'project_busy', 'Project upload capacity exceeded.');
           project = id;
           byProject.set(id, (byProject.get(id) ?? 0) + 1);
-          const result = await receive(intake, token, id, body, config),
+          const result = await admitUpload(token, id, body, bodyInfo?.wireBytes ?? 0),
             response = result.body;
           if (result.inserted) worker.wake(result.inserted, result.bytes);
           counts.accepted_events += response.acceptedEventIds.length;

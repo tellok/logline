@@ -42,7 +42,7 @@ const profile = {
   queryClients: 2,
   monitorMs: 100,
 };
-const workerConcurrency = Number(process.env.BENCH_WORKER_CONCURRENCY ?? 1);
+const workerConcurrency = Number(process.env.BENCH_WORKER_CONCURRENCY ?? 3);
 assert(
   Number.isSafeInteger(workerConcurrency) && workerConcurrency >= 1 && workerConcurrency <= 16,
   'BENCH_WORKER_CONCURRENCY must be between 1 and 16',
@@ -258,7 +258,7 @@ async function phase(name, batches) {
       firstPassBytes += bytes;
       acks.push(now - sent);
       if (paused && now < released) whilePaused += body.events.length;
-      if (index % (name === 'capacity' ? Math.ceil(batches / 6) : 8) === 0)
+      if (index % (name === 'capacity' ? Math.ceil(batches / 7) : 9) === 0)
         probes.push(watch(visible(body.projectId, body.events[0].id).then((at) => visibility.push(at - now))));
     }
     return 0;

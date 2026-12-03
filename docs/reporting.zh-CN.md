@@ -46,21 +46,22 @@ configureLogline({ plugins: [reporting] });
 
 ## 每个实例的选项
 
-| 选项                                          |             默认值 | 行为                                                                                             |
-| --------------------------------------------- | -----------------: | ------------------------------------------------------------------------------------------------ |
-| `transport`                                   |               必填 | 有名称的适配器，每次 `send(batch, { signal })` 只尝试一次，插件负责重试。                        |
-| `filter`, `sampleRate`, `levelSampleRates`    |      无、`1`、`{}` | 先执行同步谓词，再使用等级覆盖值或全局采样率；`0` 全丢，`1` 全留（仍受容量限制）。重试不再采样。 |
-| `context`, `snapshotKeys`, `transform`        |                 无 | 显式提供的应用上下文、额外需读取的数据属性名、同步脱敏回调。                                     |
-| `maxQueueEvents`, `maxQueueBytes`             |       1,000；1 MiB | 容量包括排队、重试及在途记录；字节数为各事件 UTF-8 JSON 大小之和。                               |
-| `overflowPolicy`                              |      `drop-newest` | 设为 `drop-oldest` 后，按入队顺序移除等待中的事件，直到新事件能够入队。在途事件始终保留。        |
-| `rateLimitPerSecond`                          |               不限 | 每个实例使用独立的令牌桶。初始可连续接收该数量的事件，之后按此速率持续补充。重试不消耗令牌。     |
-| `dedupeWindowMs`、`maxDedupeEntries`          |     0（关闭）、256 | 在事件入队后的指定时间内忽略脱敏内容相同的事件。指纹表满时，移除最早加入的指纹。                 |
-| `flushOnExit`                                 |             `true` | 页面隐藏或 Node 自然退出时尝试发送。                                                             |
-| `maxBatchEvents`, `maxBatchBytes`             |         50；64 KiB | 单次请求中的事件数量和 JSON 数组字节（含括号、逗号）；适配器封装的额外开销应另留余量。           |
-| `flushIntervalMs`, `maxConcurrentBatches`     |           1,000；1 | 可发送小批次的最长合并等待时间、最大同时请求数；暂停、冷却和在途限制仍生效。                     |
-| `requestTimeoutMs`, `maxAttempts`, `maxAgeMs` | 10,000；5；300,000 | 请求超时中止；首次发送也算一次尝试。生存期按本地入队时间计算，而非原始日志时间戳。               |
-| `retryBaseMs`, `retryMaxMs`                   |        500；30,000 | 延迟上限随尝试次数翻倍，直至最大值；实际等待在该上限的一半与上限之间随机取值。                   |
-| `onStatus`                                    |                 无 | 合并通知，在 `onLog` 返回后提供指标，回调失败不会中断交付。                                      |
+| 选项                                          |             默认值 | 行为                                                                                                                         |
+| --------------------------------------------- | -----------------: | ---------------------------------------------------------------------------------------------------------------------------- |
+| `transport`                                   |               必填 | 有名称的适配器，每次 `send(batch, { signal })` 只尝试一次，插件负责重试。                                                    |
+| `storage`                                     |                 无 | 可选 `ReportingStorage` 持久化发件箱（如浏览器 `createIndexedDBReportingStorage()` 或磁盘存储），跨刷新/重启保留待重试事件。 |
+| `filter`, `sampleRate`, `levelSampleRates`    |      无、`1`、`{}` | 先执行同步谓词，再使用等级覆盖值或全局采样率；`0` 全丢，`1` 全留（仍受容量限制）。重试不再采样。                             |
+| `context`, `snapshotKeys`, `transform`        |                 无 | 显式提供的应用上下文、额外需读取的数据属性名、同步脱敏回调。                                                                 |
+| `maxQueueEvents`, `maxQueueBytes`             |       1,000；1 MiB | 容量包括排队、重试及在途记录；字节数为各事件 UTF-8 JSON 大小之和。                                                           |
+| `overflowPolicy`                              |      `drop-newest` | 设为 `drop-oldest` 后，按入队顺序移除等待中的事件，直到新事件能够入队。在途事件始终保留。                                    |
+| `rateLimitPerSecond`                          |               不限 | 每个实例使用独立的令牌桶。初始可连续接收该数量的事件，之后按此速率持续补充。重试不消耗令牌。                                 |
+| `dedupeWindowMs`、`maxDedupeEntries`          |     0（关闭）、256 | 在事件入队后的指定时间内忽略脱敏内容相同的事件。指纹表满时，移除最早加入的指纹。                                             |
+| `flushOnExit`                                 |             `true` | 页面隐藏或 Node 自然退出时尝试发送。                                                                                         |
+| `maxBatchEvents`, `maxBatchBytes`             |         50；64 KiB | 单次请求中的事件数量和 JSON 数组字节（含括号、逗号）；适配器封装的额外开销应另留余量。                                       |
+| `flushIntervalMs`, `maxConcurrentBatches`     |           1,000；1 | 可发送小批次的最长合并等待时间、最大同时请求数；暂停、冷却和在途限制仍生效。                                                 |
+| `requestTimeoutMs`, `maxAttempts`, `maxAgeMs` | 10,000；5；300,000 | 请求超时中止；首次发送也算一次尝试。生存期按本地入队时间计算，而非原始日志时间戳。                                           |
+| `retryBaseMs`, `retryMaxMs`                   |        500；30,000 | 延迟上限随尝试次数翻倍，直至最大值；实际等待在该上限的一半与上限之间随机取值。                                               |
+| `onStatus`                                    |                 无 | 合并通知，在 `onLog` 返回后提供指标，回调失败不会中断交付。                                                                  |
 
 各项整数上限接受 1 到 2,147,483,647，`dedupeWindowMs` 还接受 0。采样率必须是 0 到 1 之间的有限数。非法配置在创建时抛错。每个目标独立采样、限流及去重。去重比较脱敏和转换后的等级、消息、字段、标签及上下文，忽略交付 ID、自动生成的计时字段和对象属性顺序。去重窗口从成功入队时开始。单条事件超过批次上限，或与在途事件合计超过容量时，两种溢出策略均丢弃新事件。
 
@@ -81,6 +82,6 @@ configureLogline({ plugins: [reporting] });
 - `await reporting.flush({ timeout: 5000 })` 使用常规调度器处理调用时尚未结束的记录，默认 30 秒。新日志可共用同一请求，但不延长等待范围。结果 `accepted`、`rejected`、`expired`、`discarded`、`remaining`、`timedOut` 只针对该范围。超时不取消后续发送，也不会绕过退避或暂停；指定零超时可立即查看。`maxFlushWaiters`（默认 16）限制每个实例同时等待的调用数；达到上限时，新增等待调用立即以 `RangeError` 拒绝，不设置定时器，不影响正在等待的调用。零超时查询及空队列不占用名额；完成、超时或销毁后释放名额。
 - `pause()` 暂停新请求，但在途请求、入队和过期处理继续；`resume()` 恢复。`dispose()` 永久停止入队、清理定时器、中止请求并丢弃未完成事件。退出前可先限时 `flush`；撤销授权时则直接销毁。已发往远端的数据无法撤回。
 - 开启 `flushOnExit` 后，队列非空期间会监听浏览器的 `pagehide` 和页面隐藏时的 `visibilitychange`，在 Node 中则监听 `beforeExit`。处理器返回前会按原有并发、暂停和冷却规则尝试发送符合条件的批次，并向传输层传入 `context.keepalive`。服务端上传包仅在完整请求体不超过 64 KiB 时启用 fetch keepalive。浏览器还会限制所有在途 keepalive 请求的字节总数。计划内关闭请主动等待 `flush({ timeout })`；强制终止（包括 `process.exit()`）可能丢失内存中的事件。
-- 安装可重复执行，重新配置时可复用已有实例。移除实例会停止新日志分发，已有队列仍按原生命周期运行。请显式释放已移除的实例。队列清空后会移除生命周期监听器。队列位于内存中，不提供持久发件箱及历史回放。
+- 安装可重复执行，重新配置时可复用已有实例。移除实例会停止新日志分发，已有队列仍按原生命周期运行。请显式释放已移除的实例。队列清空后会移除生命周期监听器。队列默认仅保存在内存中；显式传入 `storage`（如浏览器的 `createIndexedDBReportingStorage({ databaseName, maxEntries })` 或 Node 文件存储）可在不阻塞 `onLog` 的前提下跨页面重载或进程重启恢复未确认事件，`dispose()` 会同时清空该发件箱。插件不会回放历史诊断日志。
 
 **捕获边界：** 仅接收普通 logline 插件分发，不读取 HTML Interop 启动缓存、不安装全局 `error` / `unhandledrejection` 监听器，也不捕获接管后的普通 console 调用。由 IndexedDB 插件直接写入的启动和全局错误仍限于本地诊断；需要其他来源时请显式集成。

@@ -165,6 +165,43 @@ test('accepts only loopback deployments over HTTP and preserves deployment prefi
   }
 });
 
+test('compresses eligible payloads with gzip when opted in and skips tiny incompressible envelopes', async () => {
+  const seen = [];
+  const transport = createLoglineServerTransport({
+    ...options,
+    compression: 'gzip',
+    fetch: async (_url, init) => {
+      seen.push(init);
+      if (init.headers['content-encoding'] === 'gzip') {
+        const decompressed = await new Response(
+          new Blob([init.body]).stream().pipeThrough(new DecompressionStream('gzip')),
+        ).json();
+        assert.equal(decompressed.projectId, projectId);
+        assert.equal(decompressed.events.length, 10);
+      }
+      return Response.json({
+        acceptedEventIds: seen.length === 1 ? ['a', 'b'] : Array.from({ length: 10 }, (_, i) => `g-${i}`),
+        retryableEventIds: [],
+        rejectedEventIds: [],
+      });
+    },
+  });
+  // Small 2-event batch stays uncompressed (< 256 bytes or no savings).
+  await transport.send(batch, ctx);
+  assert.equal(seen[0].headers['content-encoding'], undefined);
+  // Larger repetitive batch compresses with Content-Encoding: gzip.
+  const large = Array.from({ length: 10 }, (_, i) => ({
+    id: `g-${i}`,
+    level: 'LOG',
+    timestamp: 1700000000000 + i,
+    message: 'Synthetic compressible observation '.repeat(12),
+  }));
+  await transport.send(large, { ...ctx, keepalive: true });
+  assert.equal(seen[1].headers['content-encoding'], 'gzip');
+  assert.equal(seen[1].keepalive, true);
+  assert.throws(() => createLoglineServerTransport({ ...options, compression: 'br' }), TypeError);
+});
+
 test('does not surface echoed credentials in fetch or response parsing errors', async () => {
   for (const fetch of [
     () => {

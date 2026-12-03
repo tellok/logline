@@ -8,7 +8,7 @@ Define the authenticated batch upload protocol, durability and overload behavior
 
 ### Requirement: Authorize and validate uploads
 
-The server SHALL accept event uploads only through `POST /api/v1/logs`. This endpoint SHALL require a write-only project key for the envelope's server-issued `projectId`. Its UTF-8 JSON envelope SHALL contain only `projectId` and a nonempty `events` array. The server SHALL enforce request, batch and event bounds and validate event IDs, severity, timestamp, message and optional structured data. Malformed or duplicate IDs that prevent identifying batch entries SHALL invalidate the envelope.
+The server SHALL accept event uploads only through `POST /api/v1/logs`. This endpoint SHALL require a write-only project key for the envelope's server-issued `projectId`. Its UTF-8 JSON envelope (`identity` or bounded `gzip` content encoding) SHALL contain only `projectId` and a nonempty `events` array. The server SHALL enforce request, batch and event bounds and validate event IDs, severity, timestamp, message and optional structured data. Malformed or duplicate IDs that prevent identifying batch entries SHALL invalidate the envelope.
 
 #### Scenario: Reject one invalid event
 
@@ -55,7 +55,7 @@ Replicas SHALL share an intake store bounded by raw event count and serialized b
 
 ### Requirement: Apply browser upload origin policy
 
-The upload route SHALL support browser preflight for POST with Authorization and Content-Type. An empty `LOGLINE_INGEST_ORIGINS` SHALL allow browser origins by default. A configured list SHALL match exact origins. Requests without an Origin header SHALL continue through normal upload authorization.
+The upload route SHALL support browser preflight for POST with Authorization, Content-Type, and Content-Encoding. An empty `LOGLINE_INGEST_ORIGINS` SHALL allow browser origins by default. A configured list SHALL match exact origins. Requests without an Origin header SHALL continue through normal upload authorization.
 
 #### Scenario: Browser origin outside the allowlist
 
@@ -64,12 +64,12 @@ The upload route SHALL support browser preflight for POST with Authorization and
 
 ### Requirement: Process and checkpoint durable batches
 
-Workers SHALL claim raw inputs in bounded batches by count, bytes and flush interval, bulk-write final records and derived tag keys atomically, and reclaim raw inputs only after a known successful commit. A transient failure or unknown outcome SHALL retain raw inputs for retry. Permanent failures SHALL leave a durable raw payload and reason available for replay.
+Workers SHALL claim raw inputs in bounded batches by count, bytes and flush interval without locking beyond the byte budget, bulk-write final records and derived tag keys and minute-bucketed severity rollups atomically, and delete raw queue segments only after a known successful commit. A transient failure or unknown outcome SHALL retain raw inputs for retry. Permanent failures SHALL leave a durable raw payload and reason available in quarantine for replay.
 
 #### Scenario: Worker crashes during delivery
 
 - **WHEN** a worker stops after fetching, after final commit or immediately before reclaiming raw inputs
-- **THEN** another worker resumes without losing an accepted event, replacing its provenance, or applying its tag updates twice.
+- **THEN** another worker resumes without losing an accepted event, replacing its provenance, or applying its tag or rollup updates twice.
 
 #### Scenario: Poison record in an otherwise valid batch
 

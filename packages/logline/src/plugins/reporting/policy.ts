@@ -28,6 +28,16 @@ function checkRate(value: number): number {
 export function normalize(options: ReportingOptions) {
   if (!options?.transport?.name || typeof options.transport.send !== 'function')
     throw new TypeError('Invalid reporting transport');
+  if (
+    options.storage !== undefined &&
+    (typeof options.storage !== 'object' ||
+      options.storage === null ||
+      typeof options.storage.load !== 'function' ||
+      typeof options.storage.put !== 'function' ||
+      typeof options.storage.remove !== 'function' ||
+      typeof options.storage.clear !== 'function')
+  )
+    throw new TypeError('Invalid storage');
   for (const key of ['filter', 'transform', 'onStatus'] as const) {
     if (options[key] !== undefined && typeof options[key] !== 'function') throw new TypeError(`Invalid ${key}`);
   }

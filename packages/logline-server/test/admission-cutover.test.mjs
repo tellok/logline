@@ -171,7 +171,7 @@ test(
       ],
     );
     await waitFor(
-      () => intake.pool.query('SELECT events::int FROM log_intake_capacity WHERE id'),
+      () => intake.pool.query('SELECT coalesce(sum(events), 0)::int AS events FROM log_intake_capacity'),
       ({ rows }) => rows[0].events === 0,
       'Worker did not checkpoint its recovered batch',
     );

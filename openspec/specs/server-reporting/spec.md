@@ -8,7 +8,7 @@ Define the optional DSN-based adapter between Logline reporting and self-hosted 
 
 ### Requirement: Resolve a project DSN to an authenticated upload
 
-The reporter SHALL expose a transport factory and a reporting-plugin factory. It SHALL extract the project UUID and project key from `https://<key>@<host>[/prefix]/<project-uuid>`, allow HTTP only on loopback, and reject passwords, query strings, and fragments.
+The reporter SHALL expose a transport factory and a reporting-plugin factory. It SHALL extract the project UUID and project key from `https://<key>@<host>[/prefix]/<project-uuid>`, allow HTTP only on loopback, reject passwords, query strings, and fragments, and optionally compress eligible payloads with `Content-Encoding: gzip`.
 
 #### Scenario: Upload via a reverse proxy prefix
 

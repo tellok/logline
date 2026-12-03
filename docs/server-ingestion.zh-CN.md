@@ -6,7 +6,7 @@
 
 reporter 接受 `https://<key>@<host>[/prefix]/<projectUUID>`（仅回环地址可使用 HTTP）。实际请求发送至 `<部署根路径>/api/v1/logs`，不在 URL 中携带凭据。不要在日志中记录 DSN 或 Authorization 请求头。
 
-**浏览器上报：** 将 `LOGLINE_INGEST_ORIGINS` 设为逗号分隔的精确浏览器 Origin 列表，例如 `https://app.example.org`。留空则接受任意浏览器来源；填入精确来源列表后仅允许这些来源。不带 `Origin` 的后端请求始终不受影响。上传路由支持 `OPTIONS` 预检，允许 `POST` 携带 `Authorization` 和 `Content-Type`。Origin 白名单只是浏览器策略，不是来源鉴真，也不能保证阻止垃圾上报。
+**浏览器上报：** 将 `LOGLINE_INGEST_ORIGINS` 设为逗号分隔的精确浏览器 Origin 列表，例如 `https://app.example.org`。留空则接受任意浏览器来源；填入精确来源列表后仅允许这些来源。不带 `Origin` 的后端请求始终不受影响。上传路由支持 `OPTIONS` 预检，允许 `POST` 携带 `Authorization`、`Content-Type` 和 `Content-Encoding`。Origin 白名单只是浏览器策略，不是来源鉴真，也不能保证阻止垃圾上报。
 
 ## 批量上报
 
@@ -28,7 +28,7 @@ reporter 接受 `https://<key>@<host>[/prefix]/<projectUUID>`（仅回环地址�
 }
 ```
 
-使用**服务端生成的项目 UUID** 而不是 slug。请求体仅接受 `projectId` 和 `events`，发送旧版 `service` 字段会被拒绝。事件 ID 为非空白字符串，UTF-8 编码不超过 128 字节。每批至少一个事件，ID 不得重复。级别为 `TRACE`、`DEBUG`、`LOG`、`WARN`、`ERROR`。时间戳为 Unix 毫秒整数，范围 `[0,253402300799999]`；消息为字符串。可选 `fields` 和 `context` 均为 JSON 对象。若提供 `context.environment`、`release`、`traceId`、`sessionId`、`userId`，值必须为不超过 1,024 字节的字符串。`tags` 为可选的扁平字符串映射：最多 16 个条目，键匹配 `^[A-Za-z_][A-Za-z0-9_-]{0,63}$`，值为非空字符串且不超过 256 字节。写入时每个标签对都会通过 GIN 索引被收录，新业务键无需任何 DDL；服务端按项目记录出现过的标签键，并随保留期清理过期键。保留其他事件属性，但顶层 `ingestKeyId` 为保留名：客户端提供此属性时该事件会被拒绝。服务端记录首次实际提交该事件的项目密钥 ID（不是原始密钥）。重放不会覆盖来源；从 v1 迁移的记录不标记密钥 ID。每个完整事件序列化后最多 65,536 UTF-8 字节，嵌套深度不超过 24，键名不超过 1,024 字节。拒绝非有限数值、NUL 和无效 Unicode。使用未压缩的 UTF-8 JSON。
+使用**服务端生成的项目 UUID** 而不是 slug。请求体仅接受 `projectId` 和 `events`，发送旧版 `service` 字段会被拒绝。事件 ID 为非空白字符串，UTF-8 编码不超过 128 字节。每批至少一个事件，ID 不得重复。级别为 `TRACE`、`DEBUG`、`LOG`、`WARN`、`ERROR`。时间戳为 Unix 毫秒整数，范围 `[0,253402300799999]`；消息为字符串。可选 `fields` 和 `context` 均为 JSON 对象。若提供 `context.environment`、`release`、`traceId`、`sessionId`、`userId`，值必须为不超过 1,024 字节的字符串。`tags` 为可选的扁平字符串映射：最多 16 个条目，键匹配 `^[A-Za-z_][A-Za-z0-9_-]{0,63}$`，值为非空字符串且不超过 256 字节。写入时每个标签对都会通过 GIN 索引被收录，新业务键无需任何 DDL；服务端按项目记录出现过的标签键，并随保留期清理过期键。保留其他事件属性，但顶层 `ingestKeyId` 为保留名：客户端提供此属性时该事件会被拒绝。服务端记录首次实际提交该事件的项目密钥 ID（不是原始密钥）。重放不会覆盖来源；从 v1 迁移的记录不标记密钥 ID。每个完整事件序列化后最多 65,536 UTF-8 字节，嵌套深度不超过 24，键名不超过 1,024 字节。拒绝非有限数值、NUL 和无效 Unicode。请求体为 UTF-8 JSON（支持未压缩或 `Content-Encoding: gzip`，压缩前后均受 `MAX_BODY_BYTES` 限制）。
 
 `202 Accepted` 响应将每个输入 ID 分类，不保证顺序：
 
@@ -50,7 +50,7 @@ reporter 接受 `https://<key>@<host>[/prefix]/<projectUUID>`（仅回环地址�
 | `DATABASE_URL`                                          |                必填 | PostgreSQL 主库 URL；PostgreSQL 16/17（集成测试使用 16，部署使用 17）                                          |
 | `INTAKE_DATABASE_URL`                                   |      `DATABASE_URL` | 原始事件持久化连接。使用独立 PostgreSQL 实例可在查询库故障时继续上报。                                         |
 | `INTAKE_MAX_EVENTS`、`INTAKE_MAX_BYTES`                 |   100000、268435456 | 全部副本共享的原始事件数与 UTF-8 字节上限，含隔离记录。                                                        |
-| `WORKER_CONCURRENCY`                                    |                   1 | 每副本同时写入查询库的批次数（1–16）。按查询延迟与数据库剩余容量调节。                                         |
+| `WORKER_CONCURRENCY`                                    |                   3 | 每副本同时写入查询库的批次数（1–16）。按查询延迟与数据库剩余容量调节。                                         |
 | `WORKER_BATCH_EVENTS`、`WORKER_BATCH_BYTES`             |        500、1048576 | 每次批处理上限，字节上限至少 65536。                                                                           |
 | `INTAKE_OVERFLOW_POLICY`                                |    `accept-fitting` | 默认尽量接收可容纳的事件。`retry-batch` 在容量不足时推迟所有新增 ID。两种策略都确认已接收的重复 ID。           |
 | `WORKER_FLUSH_MS`                                       |                 100 | 小批量最长轮询间隔（毫秒）；繁忙时连续处理。                                                                   |

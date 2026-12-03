@@ -1,3 +1,4 @@
+import { gzipSync } from 'node:zlib';
 import { waitFor } from './wait-for.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -189,6 +190,52 @@ test(
         body: '{',
       });
       assert.equal(malformed.status, 400);
+      // Gzip uploads succeed within limits, while corrupt streams, unsupported encodings and zip bombs fail safely.
+      const gzProject = await admin('POST', '/projects', { displayName: 'Compressed', slug: 'synthetic_gzip' });
+      const { key: gzKey } = await admin('POST', `/projects/${gzProject.projectId}/keys`, { name: 'Gzip Writer' });
+      const gzBody = gzipSync(Buffer.from(JSON.stringify({ projectId: gzProject.projectId, events: [event('gz-1')] })));
+      const gzRes = await fetch(`http://127.0.0.1:${b.server.address().port}/api/v1/logs`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${gzKey}`,
+          'content-type': 'application/json',
+          'content-encoding': 'gzip',
+        },
+        body: gzBody,
+      });
+      assert.equal(gzRes.status, 202);
+      assert.deepEqual((await gzRes.json()).acceptedEventIds, ['gz-1']);
+      const badGz = await fetch(`http://127.0.0.1:${b.server.address().port}/api/v1/logs`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${gzKey}`,
+          'content-type': 'application/json',
+          'content-encoding': 'gzip',
+        },
+        body: Buffer.from('not-gzip'),
+      });
+      assert.equal(badGz.status, 400);
+      const deflateRes = await fetch(`http://127.0.0.1:${b.server.address().port}/api/v1/logs`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${gzKey}`,
+          'content-type': 'application/json',
+          'content-encoding': 'deflate',
+        },
+        body: gzBody,
+      });
+      assert.equal(deflateRes.status, 415);
+      const bomb = gzipSync(Buffer.alloc(1048576 + 1024, 0x20));
+      const bombRes = await fetch(`http://127.0.0.1:${b.server.address().port}/api/v1/logs`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${gzKey}`,
+          'content-type': 'application/json',
+          'content-encoding': 'gzip',
+        },
+        body: bomb,
+      });
+      assert.equal(bombRes.status, 413);
       await admin('DELETE', `/projects/${projectId}/keys/${keyId}`);
       assert.equal((await upload(b, [event('x')])).status, 401);
       await store.query(

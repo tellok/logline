@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { createIndexedDBLoggingPlugin } from '../indexeddb';
 import { configureLogline, ERROR, LOG, resetLoglineConfig } from '../../index';
 import {
+  createIndexedDBReportingStorage,
   createReportingLoggingPlugin,
   type ReportingOptions,
   type ReportingEvent,
@@ -589,6 +590,36 @@ describe('reporting through ordinary logger dispatch', () => {
     expect(plugin.getMetrics()).toMatchObject({ discarded: 2, accepted: 1, inFlight: 0, queued: 0 });
     expect(plugin.getMetrics().failed).toBeGreaterThanOrEqual(2);
     expect(console.error).not.toHaveBeenCalled();
+  });
+
+  test('optional IndexedDB outbox persists unacknowledged events across reloads and removes settled items', async () => {
+    vi.useRealTimers();
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    try {
+      const storage = createIndexedDBReportingStorage({ databaseName: 'synthetic-outbox', maxEntries: 4 });
+      const first = destination({ storage, maxBatchEvents: 2, flushIntervalMs: 60_000 });
+      configureLogline({ plugins: [first.plugin] });
+      LOG('offline-0');
+      LOG('offline-1');
+      LOG('offline-2');
+      await expect.poll(() => first.requests.length).toBe(1);
+      // Simulate a page reload while the first batch is in flight and offline-2 is still queued:
+      // detach without calling dispose() (which intentionally clears the outbox on consent revocation).
+      plugins.delete(first.plugin);
+      resetLoglineConfig();
+      await expect.poll(async () => (await storage.load()).length).toBe(3);
+
+      const second = destination({ storage, maxBatchEvents: 5, flushIntervalMs: 50 });
+      configureLogline({ plugins: [second.plugin] });
+      const flushed = second.plugin.flush({ timeout: 2000 });
+      await expect.poll(() => second.requests.length).toBe(1);
+      expect(second.requests[0].batch.map((e) => e.message)).toEqual(['offline-0', 'offline-1', 'offline-2']);
+      accept(second.requests[0]);
+      await expect(flushed).resolves.toMatchObject({ accepted: 3, remaining: 0, timedOut: false });
+      await expect.poll(async () => (await storage.load()).length).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   test.each([

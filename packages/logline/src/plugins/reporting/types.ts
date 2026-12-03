@@ -24,8 +24,25 @@ export interface ReportingTransport {
   send(batch: readonly ReportingEvent[], context: ReportingSendContext): Promise<ReportingSendResult>;
 }
 
+/** Sanitized event metadata persisted across restarts by an optional outbox adapter. */
+export interface ReportingPersistedEntry {
+  readonly event: ReportingEvent;
+  readonly created: number;
+  readonly attempts: number;
+}
+
+/** Optional asynchronous outbox adapter (e.g. IndexedDB or Node disk file) for offline retry. */
+export interface ReportingStorage {
+  load(): Promise<readonly ReportingPersistedEntry[]>;
+  put(entries: readonly ReportingPersistedEntry[]): Promise<void>;
+  remove(ids: readonly string[]): Promise<void>;
+  clear(): Promise<void>;
+}
+
 export interface ReportingOptions {
   readonly transport: ReportingTransport;
+  /** Optional persistent outbox for retrying unacknowledged events across page reloads or process restarts. */
+  readonly storage?: ReportingStorage;
   readonly sampleRate?: number;
   readonly levelSampleRates?: Partial<Readonly<Record<LogLevelName, number>>>;
   /** Invoked once before sampling. Must be fast and synchronous. */

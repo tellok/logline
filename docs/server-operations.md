@@ -70,15 +70,15 @@ Both stores need persistent media and PostgreSQL WAL durability (including fsync
 
 For the first upgrade from direct writes, stop the old upload and key-management replicas before starting this version. Both stores must be online for the initial bounded-page import of existing key digests, revocations, retained event identities and the current minute's quota. Allow for this import in startup probe deadlines. Subsequent restarts can admit traffic with the query database offline. Intake binds to the configured query host, port, database name, login role and connection options. Treat a change to these coordinates as a datastore migration.
 
-A dedicated worker thread per replica fetches and validates raw records, bulk-inserts final rows and tag keys in one final transaction, then reclaims raw capacity. A disconnect, ambiguous commit or process exit leaves unresolved inputs available for retry. The final unique key protects earlier commits. Scrape shared `logline_ingest_backlog`, `logline_ingest_backlog_bytes`, `logline_ingest_oldest_age_seconds`, `logline_ingest_quarantined` and `logline_worker_*` once per intake database. The shared `logline_inserted_events_total` and `logline_inserted_bytes_total` count unique receipts checkpointed as delivered, including recovery from an ambiguous commit. Scrape HTTP counters per replica. Estimate sustainable outage time from backlog growth and monitor disk space, WAL and autovacuum.
+A dedicated worker thread per replica claims raw batch segments via session advisory locks, bulk-inserts pre-sorted final rows, updates tag keys and derived minute-bucketed severity rollups in one query-store statement, then deletes completed queue segments. Per-project coalescing lanes share synchronous intake commits without noisy-neighbor blocking. A disconnect, ambiguous commit or process exit leaves unresolved inputs available for immediate retry; the final unique key prevents duplicate rows or rollup inflation on replay. Scrape shared `logline_ingest_backlog`, `logline_ingest_backlog_bytes`, `logline_ingest_oldest_age_seconds`, `logline_ingest_quarantined` and `logline_worker_*` once per intake database. The shared `logline_inserted_events_total` and `logline_inserted_bytes_total` count unique receipts checkpointed as delivered, including recovery from an ambiguous commit. Scrape HTTP counters per replica. Estimate sustainable outage time from backlog growth and monitor disk space, WAL and autovacuum.
 
-Raw capacity counts serialized event bytes. Allow additional disk for completed receipts, indexes, WAL and dead tuples until vacuum. Final retention uses the original receipt time. Events recovered after an outage longer than retention may expire on the next final cleanup sweep.
+Raw capacity counts serialized event bytes across striped shards. Allow additional disk for compact completed receipts, indexes, WAL and dead tuples until vacuum. Final retention uses the original receipt time. Events recovered after an outage longer than retention may expire on the next final cleanup sweep.
 
-A permanently failed raw receipt retains its payload, failure code and capacity charge. Inspect metadata from a trusted operator session, repair the cause, then replay a specific receipt. The command uses the configured database credential.
+A permanently failed raw receipt retains its payload, failure code and capacity charge in `log_intake_quarantine`. Inspect metadata from a trusted operator session, repair the cause, then replay a specific receipt. The command uses the configured database credential.
 
 ```sql
 SELECT project_id, event_id, failure_code, attempts, received_at
-FROM log_intake_events WHERE state = 'quarantined' ORDER BY seq LIMIT 100;
+FROM log_intake_quarantine ORDER BY seq LIMIT 100;
 ```
 
 ```sh

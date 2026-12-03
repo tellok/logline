@@ -9,6 +9,7 @@ import { digest } from '../src/auth.mjs';
 import { migrate } from '../src/db.mjs';
 import { replayCommand } from '../src/intake-replay.mjs';
 import {
+  createIntakeAdmission,
   migrateIntake,
   receive,
   drainIntake,
@@ -161,8 +162,8 @@ test(
     assert.equal(backlog.retries, 1);
     const {
       rows: [retry],
-    } = await intake.query("SELECT raw,attempts,failure_code FROM log_intake_events WHERE event_id='c'");
-    assert.equal(JSON.parse(retry.raw).id, 'c');
+    } = await intake.query("SELECT payload,attempts,failure_code FROM log_intake_queue WHERE 'c'=ANY(event_ids)");
+    assert.equal(JSON.parse(retry.payload).id, 'c');
     assert.equal(retry.attempts, 1);
     assert.ok(retry.failure_code);
     await send([event('d')]);
@@ -202,9 +203,11 @@ test(
         },
       });
       assert.equal((await once(child, 'exit'))[0], 73);
-      const unresolved = await intake.query("SELECT raw FROM log_intake_events WHERE state='pending'");
-      assert.equal(unresolved.rowCount, 2);
-      assert.ok(unresolved.rows.every((r) => r.raw));
+      const unresolved = await intake.query(
+        'SELECT coalesce(sum(event_count), 0)::int AS n, bool_and(length(payload) > 0) AS ok FROM log_intake_queue',
+      );
+      assert.equal(unresolved.rows[0].n, 2);
+      assert.equal(unresolved.rows[0].ok, true);
       const prior = await final.query('SELECT ingest_key_id FROM log_events WHERE event_id=$1', [phase]);
       assert.equal(prior.rowCount, phase === 'afterFetch' ? 0 : 1);
       const tag = await final.query('SELECT last_seen::text FROM project_tag_keys');
@@ -219,6 +222,10 @@ test(
       );
     }
     assert.equal((await final.query('SELECT count(*)::int AS n FROM log_events')).rows[0].n, 6);
+    assert.equal(
+      (await final.query('SELECT coalesce(sum(event_count), 0)::int AS n FROM project_level_buckets')).rows[0].n,
+      6,
+    );
     const tagRange = await final.query(`SELECT first_seen=(SELECT min(received_at) FROM log_events) AS first_matches,
       last_seen=(SELECT max(received_at) FROM log_events) AS last_matches FROM project_tag_keys`);
     assert.deepEqual(tagRange.rows, [{ first_matches: true, last_matches: true }]);
@@ -226,11 +233,8 @@ test(
     assert.equal(counters.processed, 6);
     assert.equal(counters.inserted, 6);
     assert.equal(counters.storedBytes, counters.insertedBytes);
-    assert.equal(
-      (await intake.query("SELECT count(*)::int AS n FROM log_intake_events WHERE state='stored' AND raw IS NULL"))
-        .rows[0].n,
-      6,
-    );
+    assert.equal((await intake.query('SELECT count(*)::int AS n FROM log_intake_queue')).rows[0].n, 0);
+    assert.equal((await intake.query('SELECT count(*)::int AS n FROM log_intake_receipts')).rows[0].n, 6);
   },
 );
 
@@ -240,14 +244,15 @@ test(
   async (t) => {
     const { intake, final, project, send, drain } = await fixture(t);
     await final.query("ALTER TABLE log_events ADD CONSTRAINT synthetic_failure CHECK(message<>'poison')");
-    await send([event('ok1'), event('bad', 'poison'), event('ok2'), event('malformed')]);
-    await intake.query("UPDATE log_intake_events SET raw='invalid' WHERE event_id='malformed'");
+    await send([event('ok1'), event('bad', 'poison'), event('ok2')]);
+    await send([event('malformed')]);
+    await intake.query("UPDATE log_intake_queue SET payload='invalid' WHERE 'malformed'=ANY(event_ids)");
     const first = await drain();
     assert.equal(first.processed, 2);
     assert.equal(first.quarantined, 2);
     assert.equal((await intakeStats(intake)).quarantined, 2);
     const { rows } = await intake.query(
-      "SELECT event_id,raw,failure_code FROM log_intake_events WHERE state='quarantined' ORDER BY event_id",
+      'SELECT event_id,raw,failure_code FROM log_intake_quarantine ORDER BY event_id',
     );
     assert.equal(rows[0].failure_code, 'final_23514');
     assert.equal(JSON.parse(rows[0].raw).message, 'poison');
@@ -259,14 +264,14 @@ test(
     await replayCommand([project, 'bad'], { INTAKE_DATABASE_URL: intake.options.connectionString });
     assert.equal(await replayIntake(intake, project, 'bad'), false);
     assert.equal((await drain()).processed, 1);
-    await intake.query("UPDATE log_intake_events SET stored_at=now()-interval '31 days' WHERE state='stored'");
+    await intake.query("UPDATE log_intake_receipts SET prune_at=now()-interval '31 days'");
     assert.equal(await pruneIntakeReceipts(intake, 30, final), 0);
     assert.equal((await send([event('ok1')])).inserted, 0);
     await final.query('DELETE FROM log_events');
-    await intake.query("UPDATE log_intake_events SET available_at=now() WHERE state='stored'");
+    await intake.query("UPDATE log_intake_receipts SET prune_at=now()-interval '31 days'");
     assert.equal(await pruneIntakeReceipts(intake, 30, final), 3);
     assert.equal(
-      (await intake.query("SELECT raw FROM log_intake_events WHERE event_id='malformed'")).rows[0].raw,
+      (await intake.query("SELECT raw FROM log_intake_quarantine WHERE event_id='malformed'")).rows[0].raw,
       'invalid',
     );
   },
@@ -349,7 +354,7 @@ test('independent projects racing for the last slots cannot exceed count or byte
   const stats = await intakeStats(intake);
   assert.equal(stats.pending, 3);
   assert.equal(stats.bytes, bytes * 3);
-  assert.equal((await intake.query('SELECT count(DISTINCT project_id)::int AS n FROM log_intake_events')).rows[0].n, 3);
+  assert.equal((await intake.query('SELECT count(DISTINCT project_id)::int AS n FROM log_intake_queue')).rows[0].n, 3);
 });
 
 test('warm intake migration skips DDL and ongoing worker locks', options, async (t) => {
@@ -357,7 +362,7 @@ test('warm intake migration skips DDL and ongoing worker locks', options, async 
   const blocker = await intake.connect();
   try {
     await blocker.query(
-      'BEGIN; SELECT pg_advisory_xact_lock(1819240293, 2); LOCK log_intake_events IN ACCESS EXCLUSIVE MODE',
+      'BEGIN; SELECT pg_advisory_xact_lock(1819240293, 2); LOCK log_intake_queue IN ACCESS EXCLUSIVE MODE',
     );
     const quick = await Promise.race([migrateIntake(intake).then(() => true), delay(2000, false, { ref: false })]);
     assert.equal(quick, true);
@@ -383,7 +388,7 @@ test(
           release: (discard) => client.release(discard),
           async query(...args) {
             const result = await client.query(...args);
-            if (delayEmpty && args[0].includes('WITH candidates') && !result.rowCount) {
+            if (delayEmpty && args[0].includes('log_intake_claim') && !result.rowCount) {
               delayEmpty = false;
               empty.resolve();
               await release.promise;
@@ -489,3 +494,129 @@ test('a second worker commits its own batch while the first claim is held open',
   assert.equal(stats.lastBatchEvents, 2);
   assert.equal(stats.lastBatchBytes, heldBytes);
 });
+
+test(
+  'byte-bounded worker claims never lock beyond workerBatchBytes across 40 near-64KiB events',
+  options,
+  async (t) => {
+    const { intake, final, send } = await fixture(t);
+    const largeConfig = {
+      ...base,
+      queueEvents: 100,
+      queueBytes: 8 * 1024 * 1024,
+      projectEvents: 100,
+      projectBytes: 8 * 1024 * 1024,
+      workerBatchEvents: 40,
+      workerBatchBytes: 65536,
+    };
+    const bigPayload = 'x'.repeat(58000);
+    for (let i = 0; i < 40; i++) {
+      const res = await send([event(`big-${String(i).padStart(2, '0')}`, bigPayload)], largeConfig);
+      assert.equal(res.status, 202);
+    }
+    const firstClaimed = Promise.withResolvers();
+    const releaseFirst = Promise.withResolvers();
+    const first = drainIntake(intake, final, largeConfig, {
+      afterFetch(rows) {
+        firstClaimed.resolve(rows.map((r) => r.event_id));
+        return releaseFirst.promise;
+      },
+    });
+    let second;
+    try {
+      const heldIds = await firstClaimed.promise;
+      assert.deepEqual(heldIds, ['big-00']);
+      // While worker 1 holds big-00 open, worker 2 must immediately claim and commit big-01.
+      second = drainIntake(intake, final, largeConfig);
+      const secondResult = await Promise.race([second, delay(3000, null, { ref: false })]);
+      assert.equal(secondResult?.processed, 1, 'Second worker was blocked by over-locked byte candidates');
+      const committed = await final.query('SELECT event_id FROM log_events ORDER BY event_id');
+      assert.deepEqual(
+        committed.rows.map((r) => r.event_id),
+        ['big-01'],
+      );
+    } finally {
+      releaseFirst.resolve();
+      await Promise.all([first, second]);
+    }
+  },
+);
+
+test(
+  'coalesced cross-project admission deduplicates overlapping requests, enforces per-project quotas, and isolates locked neighbors',
+  options,
+  async (t) => {
+    const { intake, project, token } = await fixture(t);
+    const projectB = randomUUID(),
+      keyB = randomUUID(),
+      tokenB = 'llpk_' + randomBytes(32).toString('base64url'),
+      projectC = randomUUID(),
+      keyC = randomUUID(),
+      tokenC = 'llpk_' + randomBytes(32).toString('base64url'),
+      projectD = randomUUID(),
+      keyD = randomUUID(),
+      tokenD = 'llpk_' + randomBytes(32).toString('base64url'),
+      projectE = randomUUID(),
+      keyE = randomUUID(),
+      tokenE = 'llpk_' + randomBytes(32).toString('base64url');
+    await intake.query(
+      'INSERT INTO log_intake_keys(key_id,project_id,secret_digest) VALUES($1,$2,$3),($4,$5,$6),($7,$8,$9),($10,$11,$12)',
+      [
+        keyB,
+        projectB,
+        digest(tokenB),
+        keyC,
+        projectC,
+        digest(tokenC),
+        keyD,
+        projectD,
+        digest(tokenD),
+        keyE,
+        projectE,
+        digest(tokenE),
+      ],
+    );
+    const config = { ...base, queueEvents: 16, projectEvents: 4 };
+    const admit = createIntakeAdmission(intake, config);
+    const results = await Promise.all([
+      admit(token, project, { events: [event('c1'), event('c2')] }, 512),
+      admit(tokenB, projectB, { events: [event('b1'), event('b2')] }, 512),
+      admit(tokenC, projectC, { events: [event('p1')] }, 512),
+      admit(tokenD, projectD, { events: [event('d1')] }, 512),
+      admit(tokenE, projectE, { events: [event('e1')] }, 512),
+      admit(token, project, { events: [event('c2'), event('c3'), event('c4')] }, 512),
+      admit(token, project, { events: [event('c4'), event('c5')] }, 512),
+    ]);
+    assert.equal(results[0].status, 202);
+    assert.equal(results[1].status, 202);
+    assert.equal(results[2].status, 202);
+    assert.equal(results[3].status, 202);
+    assert.equal(results[4].status, 202);
+    assert.equal(results[5].status, 202);
+    assert.equal(results[6].status, 429);
+    assert.deepEqual(results[6].body.acceptedEventIds, ['c4']);
+    assert.deepEqual(results[6].body.retryableEventIds, ['c5']);
+    assert.equal((await intakeStats(intake)).pending, 9);
+
+    // Hold a quota row lock on project A and verify same-shard neighbor project E and cross-shard project B commit immediately.
+    const blocker = await intake.connect();
+    await blocker.query('BEGIN');
+    try {
+      await blocker.query('SELECT 1 FROM log_intake_quota WHERE project_id = $1 FOR UPDATE', [project]);
+      const blockedA = admit(token, project, { events: [event('c6')] }, 256);
+      const healthyB = admit(tokenB, projectB, { events: [event('b3')] }, 256);
+      const healthyE = admit(tokenE, projectE, { events: [event('e2')] }, 256);
+      const fastNeighbors = await Promise.race([Promise.all([healthyB, healthyE]), delay(2000, null, { ref: false })]);
+      assert.ok(Array.isArray(fastNeighbors), 'Healthy neighbors were head-of-line blocked by locked project quota');
+      assert.equal(fastNeighbors[0].status, 202);
+      assert.equal(fastNeighbors[1].status, 202);
+      await blocker.query('COMMIT');
+      const unblockedA = await blockedA;
+      // Project A already reached its 4-event minute quota, so isolated fallback returns 429 cleanly.
+      assert.equal(unblockedA.status, 429);
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => {});
+      blocker.release();
+    }
+  },
+);

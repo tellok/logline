@@ -250,12 +250,12 @@ export async function values(s, b) {
   }
   return { items, sampled: result.sampled, limited: false, range: frame(q) };
 }
-function bucketSql(q, intervalMs) {
+function bucketParams(q, intervalMs) {
   const width = bind(q.values, intervalMs) + '::bigint';
   // Every matching timestamp is at or after this epoch-aligned origin, so the
   // remainder is nonnegative even for a window that crosses the Unix epoch.
   const origin = bind(q.values, Math.floor(q.start / intervalMs) * intervalMs) + '::bigint';
-  return `e.timestamp_ms - ((e.timestamp_ms - ${origin}) % ${width})`;
+  return { width, origin, expr: (col) => `${col} - ((${col} - ${origin}) % ${width})` };
 }
 export async function aggregates(s, b, isSeries, max = 500) {
   object(b, 'aggregation', ['query', 'groupBy', 'metric', ...(isSeries ? ['intervalSeconds'] : []), 'limit']);
@@ -271,8 +271,9 @@ export async function aggregates(s, b, isSeries, max = 500) {
   );
   const byLevel = g.groupBy.length === 1 && g.groupBy[0] === 'level';
   const groupFields = byLevel ? 'e.level' : g.groupBy.map((f) => fieldSql(f, v)).join(',');
+  const bucket = isSeries ? bucketParams(q, g.intervalSeconds * 1000) : null;
   const dims = [
-    ...(isSeries ? [`${bucketSql(q, g.intervalSeconds * 1000)} AS bucket`] : []),
+    ...(isSeries ? [`${bucket.expr('e.timestamp_ms')} AS bucket`] : []),
     ...(groupFields ? [`jsonb_build_array(${groupFields}) AS grp`] : []),
   ];
   const metric = g.metric.op === 'count' ? 'count(*)' : `${g.metric.op}(${fieldSql(g.metric.field, v, 'number')})`;
@@ -280,10 +281,59 @@ export async function aggregates(s, b, isSeries, max = 500) {
   // as JSONB for the same tie ordering, byte budget and public representation.
   const keys = [...(isSeries ? ['bucket'] : []), ...(groupFields ? [byLevel ? 'e.level' : 'grp'] : [])];
   const order = `${isSeries ? 'bucket ASC,' : ''} value DESC NULLS LAST ${groupFields ? ',grp ASC' : ''}`;
+
+  // Use the derived minute-bucketed severity rollup for interior minutes while reading
+  // any sub-minute boundary edges directly from log_events so results stay exact.
+  const useRollup =
+    g.metric.op === 'count' &&
+    q.levelOnly &&
+    (g.groupBy.length === 0 || byLevel) &&
+    (!isSeries || g.intervalSeconds % 60 === 0) &&
+    q.end - q.start >= 120_000;
+
+  let topGroupsSql;
+  if (useRollup) {
+    const firstFull = Math.ceil(q.start / 60_000) * 60_000;
+    const lastFull = Math.floor(q.end / 60_000) * 60_000;
+    const filterClause = q.filterPredicate ? ` AND ${q.filterPredicate}` : '';
+    const sliceGroupCols = [...(isSeries ? ['1'] : []), ...(byLevel ? [isSeries ? '2' : '1'] : [])];
+    const sliceGroupClause = sliceGroupCols.length ? ` GROUP BY ${sliceGroupCols.join(',')}` : '';
+    const makeSlice = (table, timeCol, countExpr, loExpr, hiExpr) => {
+      const cols = [
+        ...(isSeries ? [`${bucket.expr('e.' + timeCol)} AS bucket`] : []),
+        ...(byLevel ? ['e.level AS lvl'] : []),
+        `${countExpr} AS c`,
+      ];
+      return `SELECT ${cols.join(',')} FROM ${table} e WHERE ($2::bigint <= $3::bigint) AND ${q.projectPredicate} AND e.${timeCol} >= ${loExpr} AND e.${timeCol} < ${hiExpr}${filterClause}${sliceGroupClause}`;
+    };
+    const firstParam = bind(v, firstFull) + '::bigint';
+    const lastParam = bind(v, lastFull) + '::bigint';
+    const slices = [];
+    if (q.start < firstFull)
+      slices.push(makeSlice('log_events', 'timestamp_ms', 'count(*)::bigint', '$2::bigint', firstParam));
+    if (firstFull < lastFull)
+      slices.push(makeSlice('project_level_buckets', 'bucket_ms', 'sum(e.event_count)::bigint', firstParam, lastParam));
+    if (lastFull < q.end)
+      slices.push(makeSlice('log_events', 'timestamp_ms', 'count(*)::bigint', lastParam, '$3::bigint'));
+    if (!isSeries && !byLevel) {
+      topGroupsSql = `SELECT coalesce(sum(c), 0)::bigint AS value FROM (${slices.join(' UNION ALL ')}) parts LIMIT ${bind(v, limit + 1)}`;
+    } else {
+      const outCols = [
+        ...(isSeries ? ['bucket'] : []),
+        ...(byLevel ? ['jsonb_build_array(lvl) AS grp'] : []),
+        'sum(c)::bigint AS value',
+      ];
+      const outGroup = [...(isSeries ? ['bucket'] : []), ...(byLevel ? ['lvl'] : [])].join(',');
+      topGroupsSql = `SELECT ${outCols.join(',')} FROM (${slices.join(' UNION ALL ')}) parts GROUP BY ${outGroup} HAVING sum(c) > 0 ORDER BY ${order} LIMIT ${bind(v, limit + 1)}`;
+    }
+  } else {
+    topGroupsSql = `SELECT ${[...dims, `${metric} AS value`].join(',')} FROM log_events e WHERE ${q.where} ${keys.length ? 'GROUP BY ' + keys.join(',') : ''} ORDER BY ${order} LIMIT ${bind(v, limit + 1)}`;
+  }
+
   // A few high-cardinality grouping values may themselves be large JSON objects. Bound the
   // result on the database side before pg decodes it, including for synchronous exports.
   const { rows: candidates } = await s.db.query(
-    `WITH top_groups AS (SELECT ${[...dims, `${metric} AS value`].join(',')} FROM log_events e WHERE ${q.where} ${keys.length ? 'GROUP BY ' + keys.join(',') : ''} ORDER BY ${order} LIMIT ${bind(v, limit + 1)}),
+    `WITH top_groups AS (${topGroupsSql}),
      sized AS (SELECT *, row_number() OVER ordered AS rn,
        sum(64 + ${groupFields ? 'octet_length(grp::text)' : '0'}) OVER ordered AS bytes FROM top_groups
        WINDOW ordered AS (ORDER BY ${order} ROWS UNBOUNDED PRECEDING))

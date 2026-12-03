@@ -37,7 +37,7 @@ configureLogline({ plugins: [reporter] });
 
 在终端中查询日志可使用 [Logline Server CLI](./docs/cli.zh-CN.md) 和个人访问令牌。`logline-server-cli log list` 默认输出便于阅读的日志，传入 `--raw` 可获取原始 API 响应。
 
-通过管理接口创建项目上报密钥，再构造 `https://<密钥>@<域名>[/部署前缀]/<项目 UUID>`。DSN 只允许向绑定项目写入，不依赖成员身份。浏览器端的 DSN 是公开的，拿到它的人可以提交事件；后端请用独立密钥，可信审计事件应由后端生成。浏览器请求默认接受任意 Origin；如需限制来源，请在服务端配置 `LOGLINE_INGEST_ORIGINS` 精确列表。没有默认云端地址，不持久化待发队列，也不上传 IndexedDB 历史记录。参阅[上报契约](./docs/reporting.zh-CN.md)、[写入接口](./docs/server-ingestion.zh-CN.md)、[管理接口](./docs/server-admin.zh-CN.md)、[日志查询](./docs/server-explorer.zh-CN.md)、[MCP 工具](./docs/server-mcp.zh-CN.md)和[部署及性能指南](./docs/server-operations.zh-CN.md)。
+通过管理接口创建项目上报密钥，再构造 `https://<密钥>@<域名>[/部署前缀]/<项目 UUID>`。DSN 只允许向绑定项目写入，不依赖成员身份。浏览器端的 DSN 是公开的，拿到它的人可以提交事件；后端请用独立密钥，可信审计事件应由后端生成。浏览器请求默认接受任意 Origin；如需限制来源，请在服务端配置 `LOGLINE_INGEST_ORIGINS` 精确列表。没有默认云端地址，也不上传 IndexedDB 诊断历史记录；可选配置 `ReportingStorage` 待发箱在页面重载间保留未确认的上报条目。参阅[上报契约](./docs/reporting.zh-CN.md)、[写入接口](./docs/server-ingestion.zh-CN.md)、[管理接口](./docs/server-admin.zh-CN.md)、[日志查询](./docs/server-explorer.zh-CN.md)、[MCP 工具](./docs/server-mcp.zh-CN.md)和[部署及性能指南](./docs/server-operations.zh-CN.md)。
 
 MCP 端点提供 `logline_server_rows` 等只读工具。指定返回列前可用 `logline_server_fields` 查看字段路径；省略 `columns` 会返回完整事件。
 支持 MCP Skills 扩展的客户端可以[发现并加载两个随附的 Skill](./docs/server-mcp.zh-CN.md#排查技能)。

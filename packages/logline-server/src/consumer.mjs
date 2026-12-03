@@ -7,16 +7,72 @@ if (!isMainThread && workerData?.loglineConsumer) {
   const { intakeUrl, url, limits } = workerData;
   const queue = createPool(intakeUrl, limits.workerConcurrency, 'consumer');
   const store = createPool(url, limits.workerConcurrency, 'store');
-  const consumers = Array.from({ length: limits.workerConcurrency }, () => startIntakeWorker(queue, store, limits));
+  let pendingEvents = 0;
+  let pendingBytes = 0;
   let next = 0;
+
+  function wakeIdle(immediate = false) {
+    for (let k = 0; k < consumers.length; k++) {
+      const idx = (next + k) % consumers.length;
+      if (!consumers[idx].busy) {
+        next = (idx + 1) % consumers.length;
+        consumers[idx].wake(0, 0, immediate);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const consumers = Array.from({ length: limits.workerConcurrency }, (_, i) =>
+    startIntakeWorker(queue, store, limits, {
+      slot: i,
+      onBacklog() {
+        wakeIdle(true);
+      },
+      onClaim(extraEvents, extraBytes) {
+        pendingEvents = Math.max(0, pendingEvents - extraEvents);
+        pendingBytes = Math.max(0, pendingBytes - extraBytes);
+      },
+    }),
+  );
+
   parentPort.on('message', async (message) => {
     if (message === 'close') {
       await Promise.all(consumers.map((consumer) => consumer.close()));
       await Promise.all([queue.end(), store.end()]);
       parentPort.close();
-    } else {
-      consumers[next].wake(message.events, message.bytes);
-      next = (next + 1) % consumers.length;
+      return;
+    }
+    pendingEvents += message.events;
+    pendingBytes += message.bytes;
+    while (pendingEvents >= limits.workerBatchEvents || pendingBytes >= limits.workerBatchBytes) {
+      const dispatchedEvents = Math.min(pendingEvents, limits.workerBatchEvents);
+      const dispatchedBytes = Math.min(pendingBytes, limits.workerBatchBytes);
+      let dispatched = false;
+      for (let k = 0; k < consumers.length; k++) {
+        const idx = (next + k) % consumers.length;
+        if (!consumers[idx].busy) {
+          next = (idx + 1) % consumers.length;
+          pendingEvents = Math.max(0, pendingEvents - dispatchedEvents);
+          pendingBytes = Math.max(0, pendingBytes - dispatchedBytes);
+          consumers[idx].wake(dispatchedEvents, dispatchedBytes, true);
+          dispatched = true;
+          break;
+        }
+      }
+      if (!dispatched) {
+        const idx = next;
+        next = (next + 1) % consumers.length;
+        pendingEvents = Math.max(0, pendingEvents - dispatchedEvents);
+        pendingBytes = Math.max(0, pendingBytes - dispatchedBytes);
+        consumers[idx].wake(dispatchedEvents, dispatchedBytes, true);
+        break;
+      }
+    }
+    if (pendingEvents > 0 || pendingBytes > 0) {
+      // Keep sub-batch arrivals accumulating in one shared counter until a full batch forms,
+      // while arming a single worker's flush timer so quiet tails still drain promptly.
+      wakeIdle(false);
     }
   });
   parentPort.postMessage('ready');
@@ -47,7 +103,17 @@ export function startConsumer({
     stopping = false,
     ready = false,
     events = 0,
+    bytes = 0,
+    flushQueued = false;
+
+  function flushSignals() {
+    flushQueued = false;
+    if (!thread || (!events && !bytes)) return;
+    thread.postMessage({ events, bytes });
+    events = 0;
     bytes = 0;
+  }
+
   function launch() {
     thread = new Worker(new URL(import.meta.url), {
       // This worker has a file entry point and needs none of the parent CLI/test runner flags.
@@ -58,6 +124,7 @@ export function startConsumer({
     thread.once('message', () => {
       ready = true;
       startup.resolve();
+      if (events || bytes) flushSignals();
     });
     thread.on('error', () => process.stderr.write('logline: intake consumer thread failed\n'));
     thread.once('exit', () => {
@@ -72,10 +139,9 @@ export function startConsumer({
     wake(count, size) {
       events += count;
       bytes += size;
-      if (thread && (events >= workerBatchEvents || bytes >= workerBatchBytes)) {
-        thread.postMessage({ events, bytes });
-        events = 0;
-        bytes = 0;
+      if (thread && !flushQueued) {
+        flushQueued = true;
+        queueMicrotask(flushSignals);
       }
     },
     async close() {

@@ -14,5 +14,5 @@ CREATE TABLE IF NOT EXISTS explorer_views (
   definition jsonb NOT NULL
 );
 CREATE INDEX IF NOT EXISTS explorer_views_owner_idx ON explorer_views(owner_id, view_id);
-CREATE INDEX IF NOT EXISTS log_events_explorer_time_idx ON log_events(project_id, timestamp_ms, event_id);
+CREATE INDEX IF NOT EXISTS log_events_explorer_time_idx ON log_events(project_id, timestamp_ms, event_id) INCLUDE (level);
 CREATE INDEX IF NOT EXISTS log_events_explorer_poll_idx ON log_events(project_id, ingest_xid, ingest_seq);

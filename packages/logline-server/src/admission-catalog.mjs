@@ -2,6 +2,28 @@ import pg from 'pg';
 import { digest } from './auth.mjs';
 import { migrate, transaction } from './db.mjs';
 
+const poolKeyCaches = new WeakMap();
+
+/** Return or initialize the bounded per-pool Relay-style key revocation/lookup cache. */
+export function getKeyCache(pool) {
+  let cache = poolKeyCaches.get(pool);
+  if (!cache) {
+    cache = new Map();
+    poolKeyCaches.set(pool, cache);
+  }
+  return cache;
+}
+
+export function rememberKeyState(pool, secretDigestHex, state) {
+  const cache = getKeyCache(pool);
+  cache.delete(secretDigestHex);
+  if (cache.size >= 4096) {
+    const oldest = cache.keys().next();
+    if (!oldest.done) cache.delete(oldest.value);
+  }
+  cache.set(secretDigestHex, state);
+}
+
 /** Mirror only key digests. A late grant or retried bootstrap can never reactivate a tombstone. */
 export async function publishKey(intake, projectId, keyId, secretDigest, revoked = false) {
   await transaction(intake, (client) =>
@@ -12,6 +34,9 @@ export async function publishKey(intake, projectId, keyId, secretDigest, revoked
       [projectId, keyId, secretDigest, revoked],
     ),
   );
+  const hex = Buffer.from(secretDigest).toString('hex');
+  if (revoked) rememberKeyState(intake, hex, { revoked: true, until: Infinity });
+  else rememberKeyState(intake, hex, { revoked: false, projectId, until: Infinity });
 }
 
 // Stream the old catalog in one snapshot without loading an installation's retained IDs into memory.
@@ -48,21 +73,24 @@ export async function initializeAdmission(intake, final, finalUrl) {
         dest,
         "SELECT key_id,project_id,encode(secret_digest,'hex') AS hash,revoked_at FROM project_keys",
         `INSERT INTO log_intake_keys(key_id,project_id,secret_digest,revoked_at)
-         SELECT key_id,project_id,decode(hash,'hex'),revoked_at FROM jsonb_to_recordset($1) AS x(key_id uuid,project_id uuid,hash text,revoked_at timestamptz)`,
+         SELECT key_id,project_id,decode(hash,'hex'),revoked_at FROM jsonb_to_recordset($1) AS x(key_id uuid,project_id uuid,hash text,revoked_at timestamptz)
+         ON CONFLICT (key_id) DO NOTHING`,
       );
       await copyRows(
         src,
         dest,
-        'SELECT project_id,event_id,ingest_key_id,received_at FROM log_events',
-        `INSERT INTO log_intake_events(project_id,event_id,key_id,received_at,state,stored_at)
-         SELECT project_id,event_id,ingest_key_id,received_at,'stored',received_at FROM jsonb_to_recordset($1) AS x(project_id uuid,event_id text,ingest_key_id uuid,received_at timestamptz)`,
+        'SELECT project_id,event_id,received_at FROM log_events',
+        `INSERT INTO log_intake_receipts(project_id,event_id,prune_at)
+         SELECT project_id,event_id,received_at FROM jsonb_to_recordset($1) AS x(project_id uuid,event_id text,received_at timestamptz)
+         ON CONFLICT (project_id,event_id) DO NOTHING`,
       );
       await copyRows(
         src,
         dest,
         "SELECT project_id,window_start,events,bytes FROM log_ingest_quota WHERE window_start >= date_trunc('minute',clock_timestamp())",
         `INSERT INTO log_intake_quota(project_id,window_start,events,bytes)
-         SELECT * FROM jsonb_to_recordset($1) AS x(project_id uuid,window_start timestamptz,events bigint,bytes bigint)`,
+         SELECT * FROM jsonb_to_recordset($1) AS x(project_id uuid,window_start timestamptz,events bigint,bytes bigint)
+         ON CONFLICT (project_id) DO NOTHING`,
       );
     });
     await dest.query('INSERT INTO log_intake_binding VALUES (true,$1)', [binding]);

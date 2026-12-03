@@ -1,16 +1,30 @@
 import { MAX_TIMER, normalize, validateResult } from './policy';
 import { watchExit } from './lifecycle';
 import { createSnapshot, deduplicationKey, type ReportingEvent } from './snapshot';
-import type { ReportingFlushResult, ReportingLoggingPlugin, ReportingMetrics, ReportingOptions } from './types';
+import {
+  createIndexedDBReportingStorage,
+  isValidPersistedEntry,
+  type IndexedDBReportingStorageOptions,
+} from './storage';
+import type {
+  ReportingFlushResult,
+  ReportingLoggingPlugin,
+  ReportingMetrics,
+  ReportingOptions,
+  ReportingPersistedEntry,
+} from './types';
 
+export { createIndexedDBReportingStorage, type IndexedDBReportingStorageOptions };
 export type { ReportingEvent, ReportingJsonValue } from './snapshot';
 export type {
   ReportingFlushResult,
   ReportingLoggingPlugin,
   ReportingMetrics,
   ReportingOptions,
+  ReportingPersistedEntry,
   ReportingSendContext,
   ReportingSendResult,
+  ReportingStorage,
   ReportingTransport,
 } from './types';
 
@@ -84,6 +98,49 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     totals.failed++;
     lastFailure = reason;
   };
+  const storage = config.storage;
+  const pendingPuts = new Map<string, ReportingPersistedEntry>();
+  const pendingRemoves = new Set<string>();
+  let storageSyncScheduled = false;
+  let storageChain: Promise<void> = Promise.resolve();
+  function scheduleStorageSync() {
+    if (!storage || storageSyncScheduled || disposed) return;
+    storageSyncScheduled = true;
+    queueMicrotask(() => {
+      storageSyncScheduled = false;
+      if (disposed || (!pendingPuts.size && !pendingRemoves.size)) return;
+      const puts = [...pendingPuts.values()];
+      const removes = [...pendingRemoves];
+      pendingPuts.clear();
+      pendingRemoves.clear();
+      storageChain = storageChain
+        .then(async () => {
+          if (disposed) return;
+          if (puts.length) await storage.put(puts);
+          if (removes.length) await storage.remove(removes);
+        })
+        .catch(() => {
+          fail('Storage failed');
+          notify();
+        });
+    });
+  }
+  function persistPut(entry: Entry) {
+    if (!storage || disposed) return;
+    pendingRemoves.delete(entry.event.id);
+    pendingPuts.set(entry.event.id, {
+      event: entry.event,
+      created: entry.created,
+      attempts: entry.attempts,
+    });
+    scheduleStorageSync();
+  }
+  function persistRemove(id: string) {
+    if (!storage || disposed) return;
+    pendingPuts.delete(id);
+    pendingRemoves.add(id);
+    scheduleStorageSync();
+  }
   // No internal console diagnostics: even asynchronous failures cannot feed a console proxy.
   function notify() {
     if (!config.onStatus || statusPending || disposed) return;
@@ -122,6 +179,7 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
   }
   function settle(entry: Entry, outcome: Outcome | 'overflow') {
     entries.delete(entry.seq);
+    persistRemove(entry.event.id);
     bytes -= entry.bytes;
     if (entry.sending) {
       inFlight--;
@@ -153,6 +211,7 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     entry.sending = false;
     inFlight--;
     inFlightBytes -= entry.bytes;
+    persistPut(entry);
   }
   // A non-cooperative adapter may retain its promise after abort. The listener holds
   // only a request key, never the timed-out batch or its completion closure.
@@ -313,6 +372,88 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     else pump(); // A browser can freeze the page as soon as the handler returns.
   }
 
+  let hydrating: Promise<void> | undefined;
+  if (storage) {
+    hydrating = storage
+      .load()
+      .then((loaded) => {
+        if (disposed || !Array.isArray(loaded) || !loaded.length) return;
+        const now = Date.now();
+        const existingIds = new Set<string>();
+        for (const current of entries.values()) existingIds.add(current.event.id);
+        const restored: Entry[] = [];
+        const staleIds: string[] = [];
+        let restoredBytes = 0;
+        let nextHydratedSeq = -loaded.length;
+        for (const item of loaded) {
+          if (!isValidPersistedEntry(item)) continue;
+          const id = item.event.id;
+          if (existingIds.has(id)) continue;
+          if (now >= item.created + config.maxAgeMs) {
+            totals.expired++;
+            staleIds.push(id);
+            continue;
+          }
+          if (item.attempts >= config.maxAttempts) {
+            totals.rejected++;
+            staleIds.push(id);
+            continue;
+          }
+          const itemBytes = new TextEncoder().encode(JSON.stringify(item.event)).byteLength;
+          if (itemBytes > 65_536 || itemBytes + 2 > config.maxBatchBytes) {
+            totals.discarded++;
+            staleIds.push(id);
+            continue;
+          }
+          if (
+            entries.size + restored.length >= config.maxQueueEvents ||
+            bytes + restoredBytes + itemBytes > config.maxQueueBytes
+          ) {
+            totals.overflow++;
+            staleIds.push(id);
+            continue;
+          }
+          existingIds.add(id);
+          restoredBytes += itemBytes;
+          restored.push({
+            seq: nextHydratedSeq++,
+            event: Object.freeze({ ...item.event }),
+            bytes: itemBytes,
+            created: Math.min(now, item.created),
+            ready: now,
+            attempts: item.attempts,
+            sending: false,
+          });
+        }
+        for (const staleId of staleIds) persistRemove(staleId);
+        if (!restored.length) {
+          if (staleIds.length) notify();
+          return;
+        }
+        const current = [...entries.entries()];
+        entries.clear();
+        for (const entry of restored) {
+          entries.set(entry.seq, entry);
+          if (!entry.attempts) {
+            freshCount++;
+            freshBytes += entry.bytes;
+          }
+        }
+        for (const [k, v] of current) entries.set(k, v);
+        bytes += restoredBytes;
+        if (config.flushOnExit && !lifecycle) lifecycle = watchExit(drainOnExit);
+        if (!paused && requests.size < config.maxConcurrentBatches) wake(now);
+        notify();
+      })
+      .catch(() => {
+        fail('Storage failed');
+        notify();
+      })
+      .finally(() => {
+        hydrating = undefined;
+      });
+  }
+
   function makeRoom(size: number) {
     if (
       size + 2 > config.maxBatchBytes ||
@@ -392,7 +533,9 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
         }
         if (rate !== undefined) credit -= 1000;
         seq = id;
-        entries.set(id, { ...snapshot, seq: id, created: now, ready: now, attempts: 0, sending: false });
+        const entry: Entry = { ...snapshot, seq: id, created: now, ready: now, attempts: 0, sending: false };
+        entries.set(id, entry);
+        persistPut(entry);
         freshCount++;
         freshBytes += snapshot.bytes;
         bytes += snapshot.bytes;
@@ -418,23 +561,39 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     flush({ timeout = 30_000 } = {}) {
       if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > MAX_TIMER)
         throw new RangeError('Invalid flush timeout');
-      if (timeout && entries.size && flushes.size >= config.maxFlushWaiters)
+      if (timeout && (entries.size || hydrating) && flushes.size >= config.maxFlushWaiters)
         return Promise.reject(new RangeError('Reporting flush waiter limit reached'));
+      const startFlush = (remainingBudget: number) =>
+        new Promise<ReportingFlushResult>((resolve) => {
+          const counts = { accepted: 0, rejected: 0, expired: 0, discarded: 0, remaining: entries.size };
+          if (!entries.size || remainingBudget <= 0) return resolve({ ...counts, timedOut: entries.size > 0 });
+          const flush: Flush = {
+            cutoff: seq,
+            counts,
+            finish(timedOut) {
+              clearTimeout(timeoutTimer);
+              flushes.delete(flush);
+              resolve({ ...counts, timedOut });
+            },
+          };
+          flushes.add(flush);
+          const timeoutTimer = setTimeout(() => flush.finish(true), remainingBudget);
+          wake(Date.now());
+        });
+      const pendingHydration = hydrating;
+      if (!pendingHydration || !timeout) return startFlush(timeout);
+      const startedAt = Date.now();
       return new Promise<ReportingFlushResult>((resolve) => {
-        const counts = { accepted: 0, rejected: 0, expired: 0, discarded: 0, remaining: entries.size };
-        if (!entries.size || !timeout) return resolve({ ...counts, timedOut: entries.size > 0 });
-        const flush: Flush = {
-          cutoff: seq,
-          counts,
-          finish(timedOut) {
-            clearTimeout(timeoutTimer);
-            flushes.delete(flush);
-            resolve({ ...counts, timedOut });
-          },
-        };
-        flushes.add(flush);
-        const timeoutTimer = setTimeout(() => flush.finish(true), timeout);
-        wake(Date.now());
+        let settled = false;
+        const hydrateTimer = setTimeout(() => {
+          settled = true;
+          resolve({ accepted: 0, rejected: 0, expired: 0, discarded: 0, remaining: entries.size, timedOut: true });
+        }, timeout);
+        void pendingHydration.finally(() => {
+          if (settled) return;
+          clearTimeout(hydrateTimer);
+          resolve(startFlush(Math.max(0, timeout - (Date.now() - startedAt))));
+        });
       });
     },
     pause() {
@@ -457,6 +616,11 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
       requests.clear();
       recent.clear();
       for (const entry of entries.values()) settle(entry, 'discarded');
+      pendingPuts.clear();
+      pendingRemoves.clear();
+      if (storage) {
+        storageChain = storageChain.then(() => storage.clear()).catch(() => undefined);
+      }
     },
   };
 }

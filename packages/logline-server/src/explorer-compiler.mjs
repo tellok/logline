@@ -157,6 +157,7 @@ export function compileQuery(query = {}, allowedIds, now = Date.now()) {
     filters.push(`e.context->>'environment'=ANY(${bind(values, env)}::text[])`);
   }
   let nodes = 0;
+  let onlyLevel = query.environments === undefined;
   function visit(node, depth) {
     if (++nodes > 40 || depth > 6) fail('Filter tree exceeds budget');
     object(node, 'filter', ['and', 'or', 'not', 'field', 'op', 'value']);
@@ -170,6 +171,7 @@ export function compileQuery(query = {}, allowedIds, now = Date.now()) {
       }
     }
     const { field, op, value } = node;
+    if (field !== 'level') onlyLevel = false;
     if (!operations.includes(op)) fail('Unknown filter operator');
     const type = typeof value;
     if (!['boolean', 'number', 'string'].includes(type) || (type === 'number' && !Number.isFinite(value)))
@@ -198,9 +200,11 @@ export function compileQuery(query = {}, allowedIds, now = Date.now()) {
   const scopePredicate = projectPredicate + ' AND ' + timePredicate;
   return {
     where: [scopePredicate, ...filters].join(' AND '),
+    projectPredicate,
     scopePredicate,
     timePredicate,
     filterPredicate: filters.join(' AND '),
+    levelOnly: onlyLevel,
     values,
     start,
     end,

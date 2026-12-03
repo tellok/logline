@@ -1,12 +1,14 @@
 // Optional Linux cgroup v2 counters include every process in the named PostgreSQL containers.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import { cpus, loadavg } from 'node:os';
 import { promisify } from 'node:util';
 const exec = promisify(execFile);
 const rounded = (n) => Number(n.toFixed(2));
 const containerIds = (process.env.BENCH_PG_CONTAINERS ?? '').split(',').filter(Boolean);
 for (const name of containerIds) assert.match(name, /^[A-Za-z0-9][A-Za-z0-9_.-]*$/);
+let linuxTicksPerSecond;
 
 async function containerStats(id) {
   const { stdout } = await exec('docker', ['exec', id, 'cat', '/sys/fs/cgroup/cpu.stat', '/sys/fs/cgroup/io.stat']);
@@ -17,6 +19,15 @@ async function containerStats(id) {
   return { cpuMs: cpu / 1000, readBytes: bytes('rbytes'), writtenBytes: bytes('wbytes') };
 }
 async function serverCpu(pid) {
+  if (process.platform === 'linux') {
+    linuxTicksPerSecond ??= Number((await exec('getconf', ['CLK_TCK'])).stdout.trim()) || 100;
+    const raw = await readFile(`/proc/${pid}/stat`, 'utf8');
+    const tail = raw
+      .slice(raw.lastIndexOf(')') + 2)
+      .trim()
+      .split(/\s+/);
+    return (1000 * (Number(tail[11]) + Number(tail[12]))) / linuxTicksPerSecond;
+  }
   const { stdout } = await exec('ps', ['-p', String(pid), '-o', 'time=']);
   const [day, clock] = stdout.trim().includes('-') ? stdout.trim().split('-') : ['0', stdout.trim()];
   return 1000 * (Number(day) * 86400 + clock.split(':').reduce((seconds, part) => seconds * 60 + Number(part), 0));

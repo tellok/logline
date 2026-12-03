@@ -70,15 +70,15 @@ Compose 的 `intake-db` 和 `db` 分别使用独立持久卷。Kubernetes 用 `I
 
 从同步写入版首次升级时，先停止旧版上报和密钥管理实例，再启动新版。首次启动需要两个库在线，服务分批导入密钥摘要、撤销记录、现有事件 ID 和当分钟配额。数据量较大时请延长启动探针宽限期。之后重启时可在查询库离线期间继续上报。接收库与配置的查询库主机、端口、数据库名、登录角色及连接 options 绑定；更换域名或数据库请按数据迁移处理。
 
-每副本的独立工作线程批量读取并校验原始记录，再在查询库事务内批量插入事件、更新标签键。提交成功后才释放原始数据占用。查询库断开、事务结果不明或进程终止时会重试；最终表的唯一键保护已提交事件。每个接收库只需采集一次共享指标 `logline_ingest_backlog`、`logline_ingest_backlog_bytes`、`logline_ingest_oldest_age_seconds`、`logline_ingest_quarantined` 和 `logline_worker_*`。共享的 `logline_inserted_events_total` 与 `logline_inserted_bytes_total` 按已确认写入的唯一事件累计，覆盖提交结果不明后重放的情况。HTTP 请求指标按副本采集。用积压增长率估算可承受的停机时间，同时观察 WAL、磁盘余量和 autovacuum。
+每副本的独立工作线程通过会话级咨询锁批量领取原始段，在单条查询库语句内批量插入预排序事件、更新标签键和分钟级级别统计视图，提交成功后物理删除已完成的队列段。接收端按项目通道合并同步提交，互不阻塞邻近项目。查询库断开、事务结果不明或进程终止时，未完成段立即可供重试；最终表的唯一键保证重放不会产生重复行或放大统计计数。每个接收库只需采集一次共享指标 `logline_ingest_backlog`、`logline_ingest_backlog_bytes`、`logline_ingest_oldest_age_seconds`、`logline_ingest_quarantined` 和 `logline_worker_*`。共享的 `logline_inserted_events_total` 与 `logline_inserted_bytes_total` 按已确认写入的唯一事件累计，覆盖提交结果不明后重放的情况。HTTP 请求指标按副本采集。用积压增长率估算可承受的停机时间，同时观察 WAL、磁盘余量和 autovacuum。
 
-接收容量按序列化事件字节计量，磁盘还需为已完成凭据、索引、WAL 及 vacuum 前的旧数据留出空间。查询库保留期从原始接收时间开始。若断连时间超过保留期，恢复写入的事件可能在下一次清理时即过期。
+接收容量按分片统计序列化事件字节，磁盘还需为精简已完成凭据表、索引、WAL 及 vacuum 前的旧数据留出空间。查询库保留期从原始接收时间开始。若断连时间超过保留期，恢复写入的事件可能在下一次清理时即过期。
 
-永久失败的原始事件及失败码保留在接收库，继续占用容量。在受信任的运维环境查看元数据，修复原因后重放指定事件。命令仅使用数据库凭据，不新增公网入口。
+永久失败的原始事件及失败码保留在 `log_intake_quarantine` 表中，继续占用容量。在受信任的运维环境查看元数据，修复原因后重放指定事件。命令仅使用数据库凭据，不新增公网入口。
 
 ```sql
 SELECT project_id, event_id, failure_code, attempts, received_at
-FROM log_intake_events WHERE state = 'quarantined' ORDER BY seq LIMIT 100;
+FROM log_intake_quarantine ORDER BY seq LIMIT 100;
 ```
 
 ```sh
