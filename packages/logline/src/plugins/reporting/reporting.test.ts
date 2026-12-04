@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { createIndexedDBLoggingPlugin } from '../indexeddb';
 import { configureLogline, ERROR, LOG, resetLoglineConfig } from '../../index';
 import {
+  createIndexedDBReportingStorage,
   createReportingLoggingPlugin,
   type ReportingOptions,
   type ReportingEvent,
@@ -20,6 +21,7 @@ type Result = ReportingSendResult;
 interface Request {
   batch: Batch;
   signal: AbortSignal;
+  keepalive?: boolean;
   resolve: (result: Result) => void;
   reject: (error: Error) => void;
 }
@@ -42,7 +44,8 @@ function destination(options: Omit<ReportingOptions, 'transport'> = {}) {
     ...options,
     transport: {
       name: 'synthetic',
-      send: (batch, { signal }) => new Promise((resolve, reject) => requests.push({ batch, signal, resolve, reject })),
+      send: (batch, { signal, keepalive }) =>
+        new Promise((resolve, reject) => requests.push({ batch, signal, keepalive, resolve, reject })),
     },
   });
   plugins.add(plugin);
@@ -201,7 +204,7 @@ describe('reporting through ordinary logger dispatch', () => {
   });
 
   test('pause, repeated installation, list replacement, reset and disposal have distinct effects', async () => {
-    const { plugin, requests } = destination({ maxBatchEvents: 1 });
+    const { plugin, requests } = destination({ maxBatchEvents: 1, flushOnExit: false });
     const target = new EventTarget();
     const listeners = vi.spyOn(target, 'addEventListener');
     vi.stubGlobal('window', target);
@@ -242,6 +245,106 @@ describe('reporting through ordinary logger dispatch', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  test('pagehide and hidden visibility immediately drain eligible work and remove idle listeners', async () => {
+    const page = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+    const browser = Object.assign(new EventTarget(), { document: page });
+    vi.stubGlobal('window', browser);
+    const add = vi.spyOn(browser, 'addEventListener');
+    const remove = vi.spyOn(browser, 'removeEventListener');
+    const { plugin, requests } = destination({ flushIntervalMs: 60_000 });
+    try {
+      configureLogline({ plugins: [plugin] });
+      expect(add).not.toHaveBeenCalled();
+      LOG('near page exit');
+      page.dispatchEvent(new Event('visibilitychange'));
+      expect(requests).toHaveLength(0);
+      page.visibilityState = 'hidden';
+      page.dispatchEvent(new Event('visibilitychange'));
+      browser.dispatchEvent(new Event('pagehide'));
+      expect(requests).toHaveLength(1);
+      expect(requests[0].keepalive).toBe(true);
+      accept(requests[0]);
+      await advance();
+      expect(remove).toHaveBeenCalledTimes(1);
+      LOG('paused');
+      plugin.pause();
+      browser.dispatchEvent(new Event('pagehide'));
+      expect(requests).toHaveLength(1);
+      plugin.resume();
+      browser.dispatchEvent(new Event('pagehide'));
+      expect(requests[1].batch[0].message).toBe('paused');
+      plugin.dispose();
+      expect(remove).toHaveBeenCalledTimes(2);
+      expect(requests[1].signal.aborted).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test('drop-oldest evicts queued entries in admission order and counts a flush cutoff discard', async () => {
+    const { plugin, requests } = destination({ maxQueueEvents: 2, maxBatchEvents: 1, overflowPolicy: 'drop-oldest' });
+    configureLogline({ plugins: [plugin] });
+    LOG('in flight');
+    await advance();
+    LOG('old queued');
+    const cutoff = plugin.flush();
+    LOG('new queued');
+    expect(plugin.getMetrics()).toMatchObject({ overflow: 1, inFlight: 1, queued: 1 });
+    accept(requests[0]);
+    await advance();
+    await expect(cutoff).resolves.toMatchObject({ accepted: 1, discarded: 1, remaining: 0 });
+    expect(requests[1].batch[0].message).toBe('new queued');
+  });
+
+  test('insufficient bytes alongside an in-flight event do not evict a queued event in vain', async () => {
+    const { plugin, requests } = destination({ maxQueueBytes: 1400, maxBatchEvents: 1, overflowPolicy: 'drop-oldest' });
+    configureLogline({ plugins: [plugin] });
+    LOG('in flight');
+    await advance();
+    LOG('queued');
+    LOG('x'.repeat(650));
+    accept(requests[0]);
+    await advance();
+    expect(requests[1].batch[0].message).toBe('queued');
+    expect(plugin.getMetrics().overflow).toBe(1);
+  });
+
+  test('admission tokens refill incrementally and retries do not consume tokens', async () => {
+    const { plugin, requests } = destination({ rateLimitPerSecond: 2 });
+    configureLogline({ plugins: [plugin] });
+    emit(3);
+    await advance();
+    requests[0].reject(new Error('transient'));
+    await advance(150);
+    expect(requests[1].batch).toEqual(requests[0].batch);
+    accept(requests[1]);
+    LOG('too soon');
+    await advance(350);
+    LOG('admitted');
+    LOG('empty');
+    await advance(1001);
+    expect(requests[2].batch.map((e) => e.message)).toEqual(['admitted']);
+    expect(plugin.getMetrics()).toMatchObject({ rateLimited: 3, accepted: 2, retried: 2 });
+  });
+
+  test('dedupe compares sanitized content, including tags, across time and acknowledgement, with bounded expiry and capacity', async () => {
+    const { plugin, requests } = destination({ dedupeWindowMs: 100, maxDedupeEntries: 2, maxBatchEvents: 1 });
+    configureLogline({ plugins: [plugin] });
+    LOG({ message: 'same', tags: { a: 'one', b: 'two' } });
+    await advance();
+    accept(requests[0]);
+    await advance();
+    LOG({ message: 'same', tags: { b: 'two', a: 'one' } });
+    LOG({ message: 'same', tags: { a: 'changed', b: 'two' } });
+    ERROR('same');
+    LOG({ message: 'same', tags: { a: 'one', b: 'two' } });
+    LOG({ message: 'same', tags: { a: 'one', b: 'two' } });
+    expect(plugin.getMetrics()).toMatchObject({ queued: 3, accepted: 1, deduplicated: 2 });
+    await advance(101);
+    LOG({ message: 'same', tags: { a: 'one', b: 'two' } });
+    expect(plugin.getMetrics()).toMatchObject({ queued: 3, inFlight: 1, deduplicated: 2 });
   });
 
   test('timeouts abort, late acknowledgements are ignored, and malformed responses exhaust the attempt budget', async () => {
@@ -489,12 +592,45 @@ describe('reporting through ordinary logger dispatch', () => {
     expect(console.error).not.toHaveBeenCalled();
   });
 
+  test('optional IndexedDB outbox persists unacknowledged events across reloads and removes settled items', async () => {
+    vi.useRealTimers();
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    try {
+      const storage = createIndexedDBReportingStorage({ databaseName: 'synthetic-outbox', maxEntries: 4 });
+      const first = destination({ storage, maxBatchEvents: 2, flushIntervalMs: 60_000 });
+      configureLogline({ plugins: [first.plugin] });
+      LOG('offline-0');
+      LOG('offline-1');
+      LOG('offline-2');
+      await expect.poll(() => first.requests.length).toBe(1);
+      // Simulate a page reload while the first batch is in flight and offline-2 is still queued:
+      // detach without calling dispose() (which intentionally clears the outbox on consent revocation).
+      plugins.delete(first.plugin);
+      resetLoglineConfig();
+      await expect.poll(async () => (await storage.load()).length).toBe(3);
+
+      const second = destination({ storage, maxBatchEvents: 5, flushIntervalMs: 50 });
+      configureLogline({ plugins: [second.plugin] });
+      const flushed = second.plugin.flush({ timeout: 2000 });
+      await expect.poll(() => second.requests.length).toBe(1);
+      expect(second.requests[0].batch.map((e) => e.message)).toEqual(['offline-0', 'offline-1', 'offline-2']);
+      accept(second.requests[0]);
+      await expect(flushed).resolves.toMatchObject({ accepted: 3, remaining: 0, timedOut: false });
+      await expect.poll(async () => (await storage.load()).length).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   test.each([
     { sampleRate: NaN },
     { sampleRate: 1.1 },
     { levelSampleRates: { ERROR: -1 } },
     { maxConcurrentBatches: 0 },
     { maxBatchEvents: 1.5 },
+    { maxDedupeEntries: 0 },
+    { rateLimitPerSecond: 0 },
+    { dedupeWindowMs: -1 },
   ])('rejects invalid options: %j', (options) => {
     expect(() => destination(options)).toThrow();
   });

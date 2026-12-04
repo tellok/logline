@@ -108,6 +108,47 @@ function direction(sort = 'desc') {
   if (!['asc', 'desc'].includes(sort)) fail('sort must be asc or desc');
   return sort;
 }
+// Build an ordered page query and bind its limit and cursor into q.values. Time and tie
+// directions differ for field samples. Only the global winners need their payloads read;
+// arbitrary filters keep the planner's choice of global index, bitmap or sequential scans.
+// Omitting select returns just the ordered keys, without fetching any event payloads.
+function orderedEvents(q, select, limit, timeOrder, tieOrder, cursor) {
+  const order = (alias) =>
+    `${alias}.timestamp_ms ${timeOrder}, ${alias}.project_id ${tieOrder}, ${alias}.event_id ${tieOrder}`;
+  const count = bind(q.values, limit);
+  const op = timeOrder === 'asc' ? '>' : '<';
+  const t = cursor && bind(q.values, cursor.t) + '::bigint';
+  const p = cursor && bind(q.values, cursor.p) + '::uuid';
+  const i = cursor && bind(q.values, cursor.i) + '::text';
+  const after = cursor ? ` AND (e.timestamp_ms,e.project_id,e.event_id) ${op} (${t},${p},${i})` : '';
+  const globalPage = (columns) => `SELECT ${columns} FROM log_events e WHERE ${q.where}${after}
+    ORDER BY ${order('e')} LIMIT ${count}`;
+  const keys = 'e.project_id,e.timestamp_ms,e.event_id';
+  if (q.projectIds.length < 2) return globalPage(select ?? keys);
+
+  let winners = globalPage(keys);
+  if (!q.filterPredicate) {
+    const projectKeys = (seek) => `SELECT ${keys} FROM log_events e
+      WHERE e.project_id=scope.project_id AND ${q.timePredicate}${seek}
+      ORDER BY e.timestamp_ms ${timeOrder},e.event_id ${tieOrder} LIMIT ${count}`;
+    let candidates = projectKeys('');
+    if (cursor) {
+      // Within the cursor project, seek both index keys. Other projects either include
+      // or skip the entire tied millisecond, depending on their place in the global order.
+      const shift = timeOrder === 'asc' ? '-' : '+';
+      const boundary = `(${t} ${shift} CASE WHEN scope.project_id ${op} ${p} THEN 1 ELSE 0 END)`;
+      candidates = `(${projectKeys(` AND scope.project_id=${p} AND (e.timestamp_ms,e.event_id) ${op} (${t},${i})`)})
+        UNION ALL (${projectKeys(` AND scope.project_id<>${p} AND e.timestamp_ms ${op} ${boundary}`)})`;
+    }
+    winners = `SELECT hit.* FROM unnest($1::uuid[]) AS scope(project_id) CROSS JOIN LATERAL (${candidates}) AS hit
+      ORDER BY ${order('hit')} LIMIT ${count}`;
+  }
+  if (select === undefined) return winners;
+  return `SELECT ${select} FROM (${winners}) AS winner
+    CROSS JOIN LATERAL (SELECT * FROM log_events e
+      WHERE e.project_id=winner.project_id AND e.event_id=winner.event_id LIMIT 1) AS e
+    ORDER BY ${order('winner')}`;
+}
 export function aggregationShape(b, q) {
   const groupBy = b.groupBy ?? [];
   list(groupBy, 0, 3, 'groupBy').forEach(fieldParts);
@@ -139,13 +180,8 @@ export async function rows(s, b, max = 100) {
   const now = p?.now ?? s.now;
   const q = scopeQuery(s, b, now);
   const v = q.values;
-  const after = p
-    ? ` AND (e.timestamp_ms,e.project_id,e.event_id) ${sort === 'asc' ? '>' : '<'} (${bind(v, p.t)}::bigint,${bind(v, p.p)}::uuid,${bind(v, p.i)}::text)`
-    : '';
-  const { rows: rs } = await s.db.query(
-    `SELECT ${projection(b.columns, v)} AS item,e.timestamp_ms AS t,e.project_id AS p,e.event_id AS i FROM log_events e WHERE ${q.where}${after} ORDER BY e.timestamp_ms ${sort},e.project_id ${sort},e.event_id ${sort} LIMIT ${bind(v, limit + 1)}`,
-    v,
-  );
+  const select = `${projection(b.columns, v)} AS item,e.timestamp_ms AS t,e.project_id AS p,e.event_id AS i`;
+  const { rows: rs } = await s.db.query(orderedEvents(q, select, limit + 1, sort, sort, p), v);
   const limited = rs.length > limit;
   if (limited) rs.pop();
   const last = rs.at(-1);
@@ -156,6 +192,70 @@ export async function rows(s, b, max = 100) {
     limited,
     nextCursor: limited ? await encode(s, b, { now, t: last.t, p: last.p, i: last.i }) : null,
   };
+}
+
+// Format a JavaScript number's round-trippable digits as a plain decimal for comparison
+// with PostgreSQL numeric. The JavaScript representation has at most 17 significant digits.
+const decimal = new Intl.NumberFormat('en-US', { useGrouping: false, maximumSignificantDigits: 21 });
+
+/** Count equality-filter values in the newest 500 readable events, applying event filters after sampling.
+ * The 501st key signals sample truncation. The limit applies separately to distinct eligible values.
+ */
+export async function values(s, b) {
+  object(b, 'values', ['query', 'field', 'limit']);
+  const limit = integer(b.limit === undefined ? 50 : b.limit, 1, 50, 'limit');
+  const q = scopeQuery(s, b);
+  // Read the underlying JSON type of context aliases even for older, malformed events.
+  const alias = ['environment', 'release', 'traceId', 'sessionId', 'userId'].includes(b.field);
+  const field = fieldSql(alias ? 'context.' + b.field : b.field, q.values);
+  const scope = { ...q, where: q.scopePredicate, filterPredicate: '' };
+  const keys = orderedEvents(scope, undefined, 501, 'desc', 'desc');
+  const activeFilters = q.filterPredicate ? ' AND ' + q.filterPredicate : '';
+  const textValue = `CASE WHEN octet_length(raw #>> '{}') <= 1024 THEN raw END`;
+  // Even the smallest finite JS numbers fit in 327 characters in plain decimal form.
+  // PostgreSQL float8 and JS can print a double differently, so keep the exact digits.
+  const scalar = `CASE jsonb_typeof(raw)
+      WHEN 'string' THEN ${textValue}
+      ${
+        b.field.startsWith('tags.') || fieldTypes[b.field] === 'string'
+          ? ''
+          : `WHEN 'boolean' THEN raw
+      WHEN 'number' THEN CASE WHEN length(trim_scale(raw::numeric)::text)<=327
+        THEN to_jsonb(trim_scale(raw::numeric)) END`
+      }
+    END`;
+  const order = 'timestamp_ms DESC,project_id DESC,event_id DESC';
+  const {
+    rows: [result],
+  } = await s.db.query(
+    `WITH recent AS MATERIALIZED (${keys}),
+      sample AS (SELECT *,row_number() OVER (ORDER BY ${order}) AS pos FROM recent ORDER BY ${order} LIMIT 500),
+      eligible AS (SELECT sample.pos,${scalar} AS value FROM sample CROSS JOIN LATERAL (
+        SELECT ${field} AS raw FROM log_events e WHERE e.project_id=sample.project_id AND e.event_id=sample.event_id
+        ${activeFilters} LIMIT 1) AS event_value),
+      counts AS (SELECT value,count(*)::int AS count,min(pos) AS first FROM eligible WHERE value IS NOT NULL GROUP BY value),
+      ranked AS ((SELECT value,count,first,false AS numeric FROM counts WHERE jsonb_typeof(value)<>'number'
+          ORDER BY count DESC,first LIMIT ${bind(q.values, limit + 1)})
+        UNION ALL SELECT to_jsonb(value::text),count,first,true FROM counts WHERE jsonb_typeof(value)='number')
+      SELECT (SELECT count(*)>500 FROM recent) AS sampled,
+        coalesce(jsonb_agg(jsonb_build_object('value',value,'count',count,'numeric',numeric) ORDER BY count DESC,first),'[]'::jsonb) AS items FROM ranked`,
+    q.values,
+  );
+  const items = [];
+  for (const candidate of result.items) {
+    const value = candidate.numeric ? Number(candidate.value) : candidate.value;
+    if (candidate.numeric && (!Number.isFinite(value) || decimal.format(value) !== candidate.value)) continue;
+    if (items.length === limit) return { items, sampled: result.sampled, limited: true, range: frame(q) };
+    items.push({ value, count: candidate.count });
+  }
+  return { items, sampled: result.sampled, limited: false, range: frame(q) };
+}
+function bucketParams(q, intervalMs) {
+  const width = bind(q.values, intervalMs) + '::bigint';
+  // Every matching timestamp is at or after this epoch-aligned origin, so the
+  // remainder is nonnegative even for a window that crosses the Unix epoch.
+  const origin = bind(q.values, Math.floor(q.start / intervalMs) * intervalMs) + '::bigint';
+  return { width, origin, expr: (col) => `${col} - ((${col} - ${origin}) % ${width})` };
 }
 export async function aggregates(s, b, isSeries, max = 500) {
   object(b, 'aggregation', ['query', 'groupBy', 'metric', ...(isSeries ? ['intervalSeconds'] : []), 'limit']);
@@ -169,25 +269,75 @@ export async function aggregates(s, b, isSeries, max = 500) {
     },
     q,
   );
-  const groups = g.groupBy.map((f) => fieldSql(f, v));
-  const interval = g.intervalSeconds * 1000;
+  const byLevel = g.groupBy.length === 1 && g.groupBy[0] === 'level';
+  const groupFields = byLevel ? 'e.level' : g.groupBy.map((f) => fieldSql(f, v)).join(',');
+  const bucket = isSeries ? bucketParams(q, g.intervalSeconds * 1000) : null;
   const dims = [
-    ...(isSeries
-      ? [`floor(e.timestamp_ms::numeric/${bind(v, interval)}::bigint)::bigint*${bind(v, interval)}::bigint AS bucket`]
-      : []),
-    ...(groups.length ? [`jsonb_build_array(${groups.join(',')}) AS grp`] : []),
+    ...(isSeries ? [`${bucket.expr('e.timestamp_ms')} AS bucket`] : []),
+    ...(groupFields ? [`jsonb_build_array(${groupFields}) AS grp`] : []),
   ];
   const metric = g.metric.op === 'count' ? 'count(*)' : `${g.metric.op}(${fieldSql(g.metric.field, v, 'number')})`;
-  const positions = dims.map((_, i) => i + 1).join(',');
-  const order = `${isSeries ? 'bucket ASC,' : ''} value DESC NULLS LAST ${groups.length ? ',grp ASC' : ''}`;
+  // Group severity as native text; encode the small set of resulting groups
+  // as JSONB for the same tie ordering, byte budget and public representation.
+  const keys = [...(isSeries ? ['bucket'] : []), ...(groupFields ? [byLevel ? 'e.level' : 'grp'] : [])];
+  const order = `${isSeries ? 'bucket ASC,' : ''} value DESC NULLS LAST ${groupFields ? ',grp ASC' : ''}`;
+
+  // Use the derived minute-bucketed severity rollup for interior minutes while reading
+  // any sub-minute boundary edges directly from log_events so results stay exact.
+  const useRollup =
+    g.metric.op === 'count' &&
+    q.levelOnly &&
+    (g.groupBy.length === 0 || byLevel) &&
+    (!isSeries || g.intervalSeconds % 60 === 0) &&
+    q.end - q.start >= 120_000;
+
+  let topGroupsSql;
+  if (useRollup) {
+    const firstFull = Math.ceil(q.start / 60_000) * 60_000;
+    const lastFull = Math.floor(q.end / 60_000) * 60_000;
+    const filterClause = q.filterPredicate ? ` AND ${q.filterPredicate}` : '';
+    const sliceGroupCols = [...(isSeries ? ['1'] : []), ...(byLevel ? [isSeries ? '2' : '1'] : [])];
+    const sliceGroupClause = sliceGroupCols.length ? ` GROUP BY ${sliceGroupCols.join(',')}` : '';
+    const makeSlice = (table, timeCol, countExpr, loExpr, hiExpr) => {
+      const cols = [
+        ...(isSeries ? [`${bucket.expr('e.' + timeCol)} AS bucket`] : []),
+        ...(byLevel ? ['e.level AS lvl'] : []),
+        `${countExpr} AS c`,
+      ];
+      return `SELECT ${cols.join(',')} FROM ${table} e WHERE ($2::bigint <= $3::bigint) AND ${q.projectPredicate} AND e.${timeCol} >= ${loExpr} AND e.${timeCol} < ${hiExpr}${filterClause}${sliceGroupClause}`;
+    };
+    const firstParam = bind(v, firstFull) + '::bigint';
+    const lastParam = bind(v, lastFull) + '::bigint';
+    const slices = [];
+    if (q.start < firstFull)
+      slices.push(makeSlice('log_events', 'timestamp_ms', 'count(*)::bigint', '$2::bigint', firstParam));
+    if (firstFull < lastFull)
+      slices.push(makeSlice('project_level_buckets', 'bucket_ms', 'sum(e.event_count)::bigint', firstParam, lastParam));
+    if (lastFull < q.end)
+      slices.push(makeSlice('log_events', 'timestamp_ms', 'count(*)::bigint', lastParam, '$3::bigint'));
+    if (!isSeries && !byLevel) {
+      topGroupsSql = `SELECT coalesce(sum(c), 0)::bigint AS value FROM (${slices.join(' UNION ALL ')}) parts LIMIT ${bind(v, limit + 1)}`;
+    } else {
+      const outCols = [
+        ...(isSeries ? ['bucket'] : []),
+        ...(byLevel ? ['jsonb_build_array(lvl) AS grp'] : []),
+        'sum(c)::bigint AS value',
+      ];
+      const outGroup = [...(isSeries ? ['bucket'] : []), ...(byLevel ? ['lvl'] : [])].join(',');
+      topGroupsSql = `SELECT ${outCols.join(',')} FROM (${slices.join(' UNION ALL ')}) parts GROUP BY ${outGroup} HAVING sum(c) > 0 ORDER BY ${order} LIMIT ${bind(v, limit + 1)}`;
+    }
+  } else {
+    topGroupsSql = `SELECT ${[...dims, `${metric} AS value`].join(',')} FROM log_events e WHERE ${q.where} ${keys.length ? 'GROUP BY ' + keys.join(',') : ''} ORDER BY ${order} LIMIT ${bind(v, limit + 1)}`;
+  }
+
   // A few high-cardinality grouping values may themselves be large JSON objects. Bound the
   // result on the database side before pg decodes it, including for synchronous exports.
   const { rows: candidates } = await s.db.query(
-    `WITH top_groups AS (SELECT ${[...dims, `${metric} AS value`].join(',')} FROM log_events e WHERE ${q.where} ${positions ? 'GROUP BY ' + positions : ''} ORDER BY ${order} LIMIT ${bind(v, limit + 1)}),
+    `WITH top_groups AS (${topGroupsSql}),
      sized AS (SELECT *, row_number() OVER ordered AS rn,
-       sum(64 + ${groups.length ? 'octet_length(grp::text)' : '0'}) OVER ordered AS bytes FROM top_groups
+       sum(64 + ${groupFields ? 'octet_length(grp::text)' : '0'}) OVER ordered AS bytes FROM top_groups
        WINDOW ordered AS (ORDER BY ${order} ROWS UNBOUNDED PRECEDING))
-     SELECT ${isSeries ? 'bucket,' : ''} ${groups.length ? 'CASE WHEN bytes<=1048576 THEN grp END AS grp,' : ''}
+     SELECT ${isSeries ? 'bucket,' : ''} ${groupFields ? 'CASE WHEN bytes<=1048576 THEN grp END AS grp,' : ''}
        value, bytes>1048576 AS overflow FROM sized ORDER BY rn`,
     v,
   );
@@ -228,16 +378,19 @@ export async function metadata(s, b, fields) {
   const q = scopeQuery(s, b);
   const v = q.values;
   if (!fields) {
+    const pairs = `SELECT DISTINCT e.project_id AS "projectId",e.context->>'environment' AS environment FROM log_events e WHERE ${q.where}`;
+    // For broad discovery, collapse repeated pairs before the outer page sort.
+    // OFFSET 0 keeps its row goal from inducing an ordered scan of the full event history.
+    // A small page across many projects can finish early on the original ordered path.
+    const collapseFirst = !q.filterPredicate && q.projectIds.length > 1 && q.projectIds.length <= offset + limit + 1;
+    const choices = collapseFirst ? `SELECT * FROM (${pairs} OFFSET 0) AS choices` : pairs;
     const { rows: rs } = await s.db.query(
-      `SELECT DISTINCT e.project_id AS "projectId",e.context->>'environment' AS environment FROM log_events e WHERE ${q.where} ORDER BY 1,2 LIMIT ${bind(v, limit + 1)} OFFSET ${bind(v, offset)}`,
+      `${choices} ORDER BY 1,2 LIMIT ${bind(v, limit + 1)} OFFSET ${bind(v, offset)}`,
       v,
     );
     return { ...page(rs, offset, limit), range: frame(q) };
   }
-  const { rows: rs } = await s.db.query(
-    `SELECT e.fields,e.context,e.tags FROM log_events e WHERE ${q.where} ORDER BY e.timestamp_ms DESC,e.project_id,e.event_id LIMIT 201`,
-    v,
-  );
+  const { rows: rs } = await s.db.query(orderedEvents(q, 'e.fields,e.context,e.tags', 201, 'desc', 'asc'), v);
   const names = new Map(Object.entries(fieldTypes).map(([name, type]) => [name, new Set([type])]));
   let incomplete = rs.length > 200;
   function collect(key, value, depth) {

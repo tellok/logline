@@ -86,6 +86,18 @@ let replay,
 const start = performance.now(),
   end = start + profile.seconds * 1000;
 const markStatus = (type, status) => inc(statuses, `${type}:${status}`);
+const acknowledged = (status) => status === 200 || status === 202;
+
+async function waitForVisible(projectId, eventId) {
+  const until = performance.now() + 30000;
+  let response;
+  do {
+    response = await request('/api/v1/explorer/detail', secret, { projectId, eventId });
+    if (response.status !== 404) return response;
+    await delay(50);
+  } while (performance.now() < until);
+  return response;
+}
 async function writer(w) {
   const every = (1000 * profile.batch * profile.writers) / profile.eventsPerSecond;
   let due = start + (w * every) / profile.writers;
@@ -116,13 +128,27 @@ async function writer(w) {
     inFlight += events.length;
     maxInFlight = Math.max(inFlight, maxInFlight);
     const sent = performance.now();
+    const expectedIds = new Set(events.map(({ id }) => id));
+    const acceptedIds = new Set();
+    let complete = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       const t = performance.now(),
         { status, data, wait } = await request('/api/v1/logs', keys.get(projectId).key, batch);
       markStatus('upload', status);
       record('uploadAttemptMs', performance.now() - t);
+      if (Array.isArray(data.acceptedEventIds)) {
+        const fromResponse = new Set(data.acceptedEventIds);
+        if (
+          fromResponse.size !== data.acceptedEventIds.length ||
+          [...fromResponse].some((id) => !expectedIds.has(id))
+        ) {
+          ackErrors++;
+          break;
+        }
+        for (const id of fromResponse) acceptedIds.add(id);
+      }
       if (
-        status === 200 &&
+        acknowledged(status) &&
         Array.isArray(data.acceptedEventIds) &&
         data.acceptedEventIds.length === events.length &&
         new Set(data.acceptedEventIds).size === events.length &&
@@ -133,12 +159,11 @@ async function writer(w) {
           firstAckAfterFailureMs = Math.round(ack - lastFailedAt);
           lastFailedAt = 0;
         }
-        acks[index] += events.length;
-        bytes += size;
+        complete = true;
         record('uploadAckMs', ack - sent);
         replay ??= batch;
         if (seq % 40 === 0) {
-          const visible = await request('/api/v1/explorer/detail', secret, { projectId, eventId: events[0].id });
+          const visible = await waitForVisible(projectId, events[0].id);
           if (visible.status === 200 && visible.data.item?.eventId === events[0].id) {
             record('ackToVisibleMs', performance.now() - ack);
             if (visible.data.item.ingestKeyId !== keys.get(projectId).keyId) ingestKeyMismatches++;
@@ -146,7 +171,7 @@ async function writer(w) {
         }
         break;
       }
-      if (status === 200) {
+      if (acknowledged(status)) {
         ackErrors++;
         break;
       }
@@ -157,11 +182,17 @@ async function writer(w) {
       }
       const pause = Math.max(wait, 250 * 2 ** attempt);
       if (attempt === 2 || performance.now() + pause >= end) {
-        deferred += events.length;
+        deferred += events.length - acceptedIds.size;
         break;
       }
       retryAttempts++;
       await delay(pause);
+    }
+    acks[index] += acceptedIds.size;
+    if (complete) bytes += size;
+    else if (acceptedIds.size) {
+      // A retryable response may still admit part of an envelope. Count each acknowledged ID exactly once.
+      bytes += Buffer.byteLength(JSON.stringify({ projectId, events: events.filter(({ id }) => acceptedIds.has(id)) }));
     }
     inFlight -= events.length;
     // No unbounded producer queue or catch-up burst if delivery stalls.
@@ -207,20 +238,26 @@ let replayOk = false;
 if (replay) {
   const r = await request('/api/v1/logs', keys.get(replay.projectId).key, replay);
   replayOk =
-    r.status === 200 &&
+    acknowledged(r.status) &&
     Array.isArray(r.data.acceptedEventIds) &&
     r.data.acceptedEventIds.length === replay.events.length &&
     replay.events.every(({ id }) => r.data.acceptedEventIds.includes(id));
 }
 // Each project is private to this run, so group counts reconcile exclusive acknowledged logical identities.
-const counts = [];
-for (const projectId of projects) {
-  const { data, status } = await request('/api/v1/explorer/groups', secret, {
-    query: { projectIds: [projectId], range: { last: '1h' } },
-    metric: { op: 'count' },
-  });
-  counts.push(status === 200 ? (data.items?.[0]?.value ?? 0) : null);
-}
+const untilDrained = performance.now() + 60000;
+let counts;
+do {
+  counts = [];
+  for (const projectId of projects) {
+    const { data, status } = await request('/api/v1/explorer/groups', secret, {
+      query: { projectIds: [projectId], range: { last: '1h' } },
+      metric: { op: 'count' },
+    });
+    counts.push(status === 200 ? (data.items?.[0]?.value ?? 0) : null);
+  }
+  if (counts.every((value, i) => value === acks[i])) break;
+  await delay(100);
+} while (performance.now() < untilDrained);
 // Exercise revocation on all explicit replica URLs with a previously working PAT.
 await setup(`/users/${userId}/tokens/${tokenId}`, undefined, 'DELETE');
 const revokedStatus = await Promise.all(

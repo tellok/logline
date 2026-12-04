@@ -1,0 +1,45 @@
+## MODIFIED Requirements
+
+### Requirement: Acknowledge durable idempotent writes
+
+The server SHALL acknowledge accepted IDs with HTTP 202 only after raw intake commits to durable storage. Query visibility SHALL follow a separate worker commit. Event identity SHALL be `(projectId, id)`, and the first commit SHALL record the project key ID as server-owned provenance. Tags SHALL be indexed and discovered per project without requiring DDL for new tag keys.
+
+#### Scenario: Replay a retained ID
+
+- **WHEN** a valid request replays a committed event ID in the same project
+- **THEN** the server acknowledges the existing event without modifying its payload or key attribution and without charging new storage quota.
+
+### Requirement: Bound admission and per-project quotas
+
+Replicas SHALL share an intake store bounded by raw event count and serialized bytes and enforce per-project fixed-minute limits on new events and serialized event bytes. The upload path SHALL use bounded concurrency, including body reads, and return retry guidance for saturation or primary unavailability.
+
+#### Scenario: Exhaust a project quota
+
+- **WHEN** the remaining quota cannot fit all new valid events in the batch
+- **THEN** the server returns 429 with accepted duplicates, retryable new IDs, permanent rejections, and retry timing.
+
+#### Scenario: Overflow policy
+
+- **WHEN** a new batch would exceed raw count or bytes
+- **THEN** the default policy accepts fitting events and an operator may instead configure the server to defer all fresh IDs in that batch. Existing acknowledged inputs are never evicted.
+
+#### Scenario: Final database offline
+
+- **WHEN** the independently deployed query database is unavailable
+- **THEN** intake continues to authenticate existing keys and durably acknowledge uploads until capacity is reached, then supplies retry guidance for unaccepted IDs.
+
+## ADDED Requirements
+
+### Requirement: Process and checkpoint durable batches
+
+Workers SHALL claim raw inputs in bounded batches by count, bytes and flush interval, bulk-write final records and derived tag keys atomically, and reclaim raw inputs only after a known successful commit. A transient failure or unknown outcome SHALL retain raw inputs for retry. Permanent failures SHALL leave a durable raw payload and reason available for replay.
+
+#### Scenario: Worker crashes during delivery
+
+- **WHEN** a worker stops after fetching, after final commit or immediately before reclaiming raw inputs
+- **THEN** another worker resumes without losing an accepted event, replacing its provenance, or applying its tag updates twice.
+
+#### Scenario: Poison record in an otherwise valid batch
+
+- **WHEN** an input repeatedly fails due to a permanent data error
+- **THEN** valid siblings can commit and an operator can replay the preserved failed input after correcting the cause.

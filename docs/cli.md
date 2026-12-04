@@ -2,7 +2,7 @@
 
 [简体中文](./cli.zh-CN.md) | [README](../README.md)
 
-The `logline-server-cli` command queries a self-hosted Logline server through its [Explorer API](./server-explorer.md). It requires Node.js 22.12 or later and a [personal access token](./server-admin.md) with `logs:read`. The token owner's current project grants determine which logs the server returns.
+The `logline-server-cli` command queries a self-hosted Logline server through its [Explorer API](./server-explorer.md). It requires Node.js 22.12 or later and a [personal access token](./server-admin.md) with `logs:read`. The token owner's current project grants determine which logs the server returns. For split deployments, set `LOGLINE_URL` to the private management origin.
 
 ## Connect and search
 

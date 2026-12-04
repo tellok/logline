@@ -1,6 +1,6 @@
 import { authorize } from './auth.mjs';
 import { fail, integer, object, projectIds, uuid } from './explorer-compiler.mjs';
-import { aggregates, columns, detail, metadata, projects, refresh, rows } from './explorer-query.mjs';
+import { aggregates, columns, detail, metadata, projects, refresh, rows, values } from './explorer-query.mjs';
 import { views } from './explorer-views.mjs';
 
 function csv(value) {
@@ -80,6 +80,7 @@ const actions = [
   'projects',
   'selectors',
   'fields',
+  'values',
   'rows',
   'groups',
   'series',
@@ -119,6 +120,9 @@ export async function runExplorer({ db, token, action, body = {}, id, method = '
       case 'fields':
       case 'selectors':
         result = await metadata(s, body, action === 'fields');
+        break;
+      case 'values':
+        result = await values(s, body);
         break;
       case 'detail':
       case 'context':

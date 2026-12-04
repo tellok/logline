@@ -29,18 +29,6 @@ export function requireAdmin(token, adminToken) {
 
 export const validProjectKey = (token) => typeof token === 'string' && /^llpk_[A-Za-z0-9_-]{43}$/.test(token);
 
-/** Check an ingest credential against the primary without consulting membership or accepting PATs. */
-export async function authorizeUpload(db, token, projectId) {
-  if (!validProjectKey(token)) throw unauthenticated();
-  const { rows } = await db.query(
-    'SELECT project_id,key_id FROM project_keys WHERE secret_digest=$1 AND revoked_at IS NULL',
-    [digest(token)],
-  );
-  if (!rows.length) throw unauthenticated();
-  if (rows[0].project_id !== projectId) throw httpError(403, 'forbidden', 'Operation not permitted');
-  return rows[0].key_id;
-}
-
 /** Authenticate a PAT and resolve current, operation-scoped projects from the primary in one snapshot.
  * Omit projectIds for discovery; specify them for all-or-nothing authorization (no existence oracle).
  * Pass a pg Pool, or a checked-out client for a request transaction. Never cache the result across requests.

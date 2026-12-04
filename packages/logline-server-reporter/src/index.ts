@@ -11,6 +11,8 @@ export interface LoglineServerOptions {
   readonly dsn: string;
   /** Optional fetch-compatible client, for example in a non-browser runtime. */
   readonly fetch?: typeof fetch;
+  /** Optional payload compression. When set to `'gzip'`, compresses eligible request bodies with `Content-Encoding: gzip`. */
+  readonly compression?: 'none' | 'gzip';
 }
 
 /** Parse the raw DSN before URL normalization; never include credentials or parser diagnostics in errors. */
@@ -97,41 +99,62 @@ async function acknowledgement(response: Response): Promise<ReportingSendResult>
   };
 }
 
+async function compressGzip(json: string, rawBytes: number): Promise<Uint8Array<ArrayBuffer> | undefined> {
+  if (typeof CompressionStream !== 'function' || rawBytes < 256) return undefined;
+  const stream = new Blob([json]).stream().pipeThrough(new CompressionStream('gzip'));
+  const buffer = await new Response(stream).arrayBuffer();
+  const compressed = new Uint8Array(buffer);
+  return compressed.byteLength < rawBytes ? compressed : undefined;
+}
+
 /** Create a one-attempt HTTP transport. The reporting plugin owns all buffering, retries and timeouts. */
 export function createLoglineServerTransport(options: LoglineServerOptions): ReportingTransport {
   const { endpoint, projectId, key } = destination(options.dsn);
   const request = options.fetch ?? globalThis.fetch;
   if (typeof request !== 'function') throw new TypeError('Expected a fetch implementation');
+  const compression = options.compression ?? 'none';
+  if (compression !== 'none' && compression !== 'gzip') throw new TypeError('Invalid compression option');
   return {
     name: 'logline-server',
-    async send(batch, { signal }) {
+    async send(batch, { signal, keepalive }) {
       signal.throwIfAborted();
       let response: Response;
       try {
+        const json = JSON.stringify({ projectId, events: batch });
+        const rawBytes = new TextEncoder().encode(json).byteLength;
+        const gzipped = compression === 'gzip' ? await compressGzip(json, rawBytes) : undefined;
+        signal.throwIfAborted();
+        const wireBytes = gzipped ? gzipped.byteLength : rawBytes;
+        const headers: Record<string, string> = gzipped
+          ? { 'content-type': 'application/json', 'content-encoding': 'gzip', authorization: `Bearer ${key}` }
+          : { 'content-type': 'application/json', authorization: `Bearer ${key}` };
         response = await request(endpoint, {
           method: 'POST',
           credentials: 'omit',
           redirect: 'error',
           cache: 'no-store',
           signal,
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
-          body: JSON.stringify({ projectId, events: batch }),
+          headers,
+          body: gzipped ?? json,
+          // The Fetch keepalive limit applies to the complete encoded envelope.
+          keepalive: Boolean(keepalive && wireBytes <= 65_536),
         });
-      } catch {
+      } catch (error) {
         // A custom fetch implementation may include its request headers in the error.
         signal.throwIfAborted();
+        if (error instanceof DOMException && error.name === 'AbortError') throw error;
         throw new Error('Ingestion request failed');
       }
       const delay = retryAfter(response.headers.get('Retry-After'));
-      // Quota exhaustion can acknowledge already committed IDs while deferring only new ones.
-      if (response.ok || response.status === 429) {
+      // Quota and intake capacity can defer new IDs while acknowledging IDs already received durably.
+      if (response.ok || response.status === 429 || response.status === 503) {
         try {
           const result = await acknowledgement(response);
           return { ...result, retryAfterMs: Math.max(delay ?? 0, result.retryAfterMs ?? 0) };
         } catch {
           signal.throwIfAborted();
           if (response.ok) throw new Error('Invalid ingestion acknowledgement');
-          // A generic gateway 429 may have an HTML or empty response rather than a partition.
+          // A generic gateway can return an HTML or empty retryable response.
         }
       } else {
         // Ignore cleanup failures; a stream cancellation error can contain the upstream response body.

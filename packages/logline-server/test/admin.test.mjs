@@ -1,3 +1,4 @@
+import { waitFor } from './wait-for.mjs';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { startServer } from '../src/server.mjs';
@@ -232,21 +233,22 @@ test(
           await call('POST', logs, batch, 401, token);
         await call('POST', logs, { ...batch, service: 'legacy' }, 400, first.key);
         await call('POST', logs, { ...batch, projectId: q }, 403, first.key);
-        assert.deepEqual((await call('POST', logs, batch, 200, first.key)).acceptedEventIds, ['key-check']);
+        assert.deepEqual((await call('POST', logs, batch, 202, first.key)).acceptedEventIds, ['key-check']);
         await call('GET', path, undefined, 401, first.key);
         await call('GET', '/api/v1/explorer/projects', undefined, 401, first.key);
-        assert.equal(
-          (await call('POST', '/api/v1/explorer/rows', { query: { projectIds: [p] } }, 200, reader.secret)).items[0]
-            .message,
-          'synthetic',
+        const rows = await waitFor(
+          () => call('POST', '/api/v1/explorer/rows', { query: { projectIds: [p] } }, 200, reader.secret),
+          (result) => result.items.length > 0,
+          'The authorized reader should see the uploaded event',
         );
+        assert.equal(rows.items[0].message, 'synthetic');
         await call('PATCH', `/users/${u}`, { enabled: false });
-        await call('POST', logs, batch, 200, first.key);
+        await call('POST', logs, batch, 202, first.key);
         await call('DELETE', `/projects/${q}/keys/${first.keyId}`, undefined, 404);
         await del(path + '/' + first.keyId);
         await del(path + '/' + first.keyId);
         for (let i = 0; i < 2; i++) await call('POST', logs, batch, 401, first.key);
-        await call('POST', logs, batch, 200, second.key);
+        await call('POST', logs, batch, 202, second.key);
         assert.ok((await get(path)).items.find((row) => row.keyId === first.keyId).revokedAt);
       },
     );

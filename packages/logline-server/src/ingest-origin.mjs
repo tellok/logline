@@ -29,13 +29,13 @@ export function ingestOriginHeaders(req, allowed) {
   const requested = (req.headers['access-control-request-headers'] ?? '').toLowerCase().split(',');
   if (
     req.headers['access-control-request-method'] !== 'POST' ||
-    requested.some((name) => !['', 'authorization', 'content-type'].includes(name.trim()))
+    requested.some((name) => !['', 'authorization', 'content-type', 'content-encoding'].includes(name.trim()))
   )
     throw httpError(403, 'preflight', 'Unsupported browser upload method or headers.');
   return {
     ...headers,
     vary: 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers',
     'access-control-allow-methods': 'POST',
-    'access-control-allow-headers': 'Authorization, Content-Type',
+    'access-control-allow-headers': 'Authorization, Content-Type, Content-Encoding',
   };
 }

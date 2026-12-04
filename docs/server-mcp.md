@@ -2,7 +2,7 @@
 
 [简体中文](./server-mcp.zh-CN.md)
 
-Use `logline-server` as a remote **Streamable HTTP** MCP server. Set the client URL to `https://<your-host>/mcp`, and configure `Authorization: Bearer <user PAT>` in the client's secret-backed HTTP headers. Use HTTPS outside loopback. The token needs the `logs:read` operation scope; its owner needs read access to the relevant projects. Project ingestion keys and the bootstrap administrator token cannot query logs. Authorized readers can filter on `ingestKeyId`, the ID (not the secret) of the key used to submit the event; it may be `null` for historical records. Do not use a browser client, embed credentials in a URL, or include tokens in tool arguments. To turn off the endpoint, set `LOGLINE_MCP_ENABLED=false` on every replica.
+Use `logline-server` as a remote **Streamable HTTP** MCP server. Set the client URL to `https://<your-host>/mcp`, and configure `Authorization: Bearer <user PAT>` in the client's secret-backed HTTP headers. Use HTTPS outside loopback. The token needs the `logs:read` operation scope; its owner needs read access to the relevant projects. Project ingestion keys and the bootstrap administrator token cannot query logs. Authorized readers can filter on `ingestKeyId`, the ID (not the secret) of the key used to submit the event; it may be `null` for historical records. Do not use a browser client, embed credentials in a URL, or include tokens in tool arguments. To turn off the endpoint, set `LOGLINE_MCP_ENABLED=false` on every replica. In split deployments, use the private management origin for `/mcp`.
 
 ## Connect
 
@@ -58,7 +58,7 @@ The text in `result.content[0]` is the JSON Explorer result; it retains the Expl
 
 For `rows`, use built-in columns such as `timestamp` and `environment`, or specific paths such as `fields.tradeDate`. Run `logline_server_fields` to discover available paths. If a column name is invalid, the tool lists all invalid positions in the zero-based array, for example `columns[1]`. Omit `columns` to return complete events.
 
-Tools call the same scoped queries as the [HTTP Explorer](./server-explorer.md); they neither connect to a separate log index nor cache an earlier grant decision. Direct or team changes apply to existing tokens. Future Web clients should use HTTP Explorer via a trusted backend, not depend on MCP.
+Tools call the same scoped queries as the [HTTP Explorer](./server-explorer.md); they neither connect to a separate log index nor cache an earlier grant decision. Direct or team changes apply to existing tokens. The [built-in Web UI](./server-explorer.md#use-the-web-ui) uses the HTTP Explorer and works with MCP disabled.
 
 ## Investigation skill
 

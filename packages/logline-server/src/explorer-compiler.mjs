@@ -150,12 +150,14 @@ export function compileQuery(query = {}, allowedIds, now = Date.now()) {
   const values = [singleProject ? scopedIds[0] : scopedIds, start, end];
   // Scalar equality lets PostgreSQL use the project-first index for ordered reads.
   const projectPredicate = singleProject ? 'e.project_id=$1::uuid' : 'e.project_id=ANY($1::uuid[])';
-  const parts = [projectPredicate, 'e.timestamp_ms >= $2::bigint', 'e.timestamp_ms < $3::bigint'];
+  const timePredicate = 'e.timestamp_ms >= $2::bigint AND e.timestamp_ms < $3::bigint';
+  const filters = [];
   if (query.environments !== undefined) {
     const env = list(query.environments, 1, 32, 'environments').map((v) => text(v, 'environment'));
-    parts.push(`e.context->>'environment'=ANY(${bind(values, env)}::text[])`);
+    filters.push(`e.context->>'environment'=ANY(${bind(values, env)}::text[])`);
   }
   let nodes = 0;
+  let onlyLevel = query.environments === undefined;
   function visit(node, depth) {
     if (++nodes > 40 || depth > 6) fail('Filter tree exceeds budget');
     object(node, 'filter', ['and', 'or', 'not', 'field', 'op', 'value']);
@@ -169,6 +171,7 @@ export function compileQuery(query = {}, allowedIds, now = Date.now()) {
       }
     }
     const { field, op, value } = node;
+    if (field !== 'level') onlyLevel = false;
     if (!operations.includes(op)) fail('Unknown filter operator');
     const type = typeof value;
     if (!['boolean', 'number', 'string'].includes(type) || (type === 'number' && !Number.isFinite(value)))
@@ -193,6 +196,18 @@ export function compileQuery(query = {}, allowedIds, now = Date.now()) {
     const operator = { eq: '=', neq: '<>', lt: '<', lte: '<=', gt: '>', gte: '>=' }[op];
     return `(${expr} ${operator} ${bind(values, value)}::${{ number: 'numeric', boolean: 'boolean', string: 'text' }[type]})`;
   }
-  if (query.where !== undefined) parts.push(visit(query.where, 0));
-  return { where: parts.join(' AND '), values, start, end, projectIds: scopedIds };
+  if (query.where !== undefined) filters.push(visit(query.where, 0));
+  const scopePredicate = projectPredicate + ' AND ' + timePredicate;
+  return {
+    where: [scopePredicate, ...filters].join(' AND '),
+    projectPredicate,
+    scopePredicate,
+    timePredicate,
+    filterPredicate: filters.join(' AND '),
+    levelOnly: onlyLevel,
+    values,
+    start,
+    end,
+    projectIds: scopedIds,
+  };
 }

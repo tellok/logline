@@ -5,6 +5,7 @@ export const MAX_TIMER = 2_147_483_647;
 const defaults = {
   maxQueueEvents: 1000,
   maxQueueBytes: 1024 * 1024,
+  maxDedupeEntries: 256,
   maxBatchEvents: 50,
   maxBatchBytes: 64 * 1024,
   flushIntervalMs: 1000,
@@ -27,9 +28,30 @@ function checkRate(value: number): number {
 export function normalize(options: ReportingOptions) {
   if (!options?.transport?.name || typeof options.transport.send !== 'function')
     throw new TypeError('Invalid reporting transport');
+  if (
+    options.storage !== undefined &&
+    (typeof options.storage !== 'object' ||
+      options.storage === null ||
+      typeof options.storage.load !== 'function' ||
+      typeof options.storage.put !== 'function' ||
+      typeof options.storage.remove !== 'function' ||
+      typeof options.storage.clear !== 'function')
+  )
+    throw new TypeError('Invalid storage');
   for (const key of ['filter', 'transform', 'onStatus'] as const) {
     if (options[key] !== undefined && typeof options[key] !== 'function') throw new TypeError(`Invalid ${key}`);
   }
+  const { overflowPolicy = 'drop-newest', flushOnExit = true, dedupeWindowMs = 0, rateLimitPerSecond } = options;
+  if (overflowPolicy !== 'drop-oldest' && overflowPolicy !== 'drop-newest')
+    throw new RangeError('Invalid overflowPolicy');
+  if (typeof flushOnExit !== 'boolean') throw new TypeError('Invalid flushOnExit');
+  if (!Number.isSafeInteger(dedupeWindowMs) || dedupeWindowMs < 0 || dedupeWindowMs > MAX_TIMER)
+    throw new RangeError('Invalid dedupeWindowMs');
+  if (
+    rateLimitPerSecond !== undefined &&
+    (!Number.isSafeInteger(rateLimitPerSecond) || rateLimitPerSecond < 1 || rateLimitPerSecond > MAX_TIMER)
+  )
+    throw new RangeError('Invalid rateLimitPerSecond');
   const limits = { ...defaults };
   for (const key of Object.keys(defaults) as (keyof typeof defaults)[]) {
     const value = options[key] === undefined ? defaults[key] : options[key];
@@ -45,6 +67,10 @@ export function normalize(options: ReportingOptions) {
   return {
     ...options,
     ...limits,
+    overflowPolicy,
+    flushOnExit,
+    dedupeWindowMs,
+    rateLimitPerSecond,
     levelSampleRates: rates,
     sampleRate: checkRate(options.sampleRate === undefined ? 1 : options.sampleRate),
   };

@@ -44,3 +44,22 @@ The reporter SHALL provide metrics, `flush`, `pause`, `resume`, and `dispose`. F
 
 - **WHEN** the application replaces the configured reporter or resets Logline configuration
 - **THEN** new dispatch to the removed instance stops and its existing queue remains under its own lifecycle controls.
+
+### Requirement: Bound optional client admission and lifecycle flush
+
+Reporting SHALL allow bounded rate limiting, duplicate suppression within a time window, selection of oldest or newest queued events to drop on overflow, best-effort lifecycle flushing, and an optional asynchronous outbox storage adapter for retrying unacknowledged events across reloads or restarts. Capture SHALL return without waiting for network delivery or storage writes, and local drops SHALL be observable.
+
+#### Scenario: Burst exceeds the configured client limits
+
+- **WHEN** a burst contains repeated events or exceeds configured rate or queue capacity
+- **THEN** the configured policy accounts for local drops and protects in-flight events.
+
+#### Scenario: Application exits with buffered events
+
+- **WHEN** lifecycle flushing is enabled and the browser hides the page or Node signals beforeExit
+- **THEN** the reporter attempts a bounded drain and disposal removes its listeners.
+
+#### Scenario: Reload with an opt-in retry outbox
+
+- **WHEN** a reporting instance is configured with a `ReportingStorage` outbox and reloads before pending events settle
+- **THEN** unexpired entries within queue bounds are restored for delivery and removed once settled or disposed.

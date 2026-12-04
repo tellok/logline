@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title data-i18n>Log explorer · Logline</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23152c2b'/%3E%3Cpath d='m7 22 7-13m0 13 7-13m0 13 4-7' stroke='%2366d9b5' stroke-width='3.5'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body class="explorer-app">
+    <svg aria-hidden="true" class="symbol-library" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <symbol id="brand" viewBox="0 0 32 32">
+          <path fill="#de4d16" d="M1 25 11 6h6L7 25z" />
+          <path fill="#f57423" d="M11 25 21 6h6L17 25z" />
+          <path fill="#ffa241" d="m21 25 7-13h4l-7 13z" />
+        </symbol>
+        <symbol id="collapse-icon" viewBox="0 0 24 24">
+          <path d="M4 4v16m16-8H8m5-5-5 5 5 5" />
+        </symbol>
+        <symbol id="error-icon" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 7v6m0 3.5h.01" />
+        </symbol>
+        <symbol id="warning-icon" viewBox="0 0 24 24">
+          <path d="m10.4 4.9-8 13.7A1.6 1.6 0 0 0 3.8 21h16.4a1.6 1.6 0 0 0 1.4-2.4l-8-13.7a1.9 1.9 0 0 0-3.2 0Z" />
+          <path d="M12 9v5m0 3h.01" />
+        </symbol>
+        <symbol id="debug-icon" viewBox="0 0 24 24">
+          <rect x="7" y="7" width="10" height="13" rx="5" />
+          <path d="m9 4 2 3m4-3-2 3M3 9l4 2m14-2-4 2M3 14h4m10 0h4M4 20l4-3m12 3-4-3m-4-7v5" />
+        </symbol>
+        <symbol id="terminal" viewBox="0 0 24 24">
+          <rect x="3" y="4" width="18" height="16" rx="3" />
+          <path d="m7 9 3 3-3 3m6 0h4" />
+        </symbol>
+        <symbol id="bookmark" viewBox="0 0 24 24"><path d="M6 5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v15l-6-4-6 4Z" /></symbol>
+        <symbol id="grid" viewBox="0 0 24 24">
+          <rect x="3" y="3" width="7" height="7" rx="1.5" />
+          <rect x="14" y="3" width="7" height="7" rx="1.5" />
+          <rect x="3" y="14" width="7" height="7" rx="1.5" />
+          <rect x="14" y="14" width="7" height="7" rx="1.5" />
+        </symbol>
+        <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" /></symbol>
+        <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+        <symbol id="box" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 10 9-5M3 7l9 5v10" /></symbol>
+        <symbol id="layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5" /></symbol>
+        <symbol id="clock" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 7v5l3 2" />
+        </symbol>
+        <symbol id="search-icon" viewBox="0 0 24 24">
+          <circle cx="10.5" cy="10.5" r="6.5" />
+          <path d="m16 16 5 5" />
+        </symbol>
+        <symbol id="refresh-icon" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2 6m2-13v6h-6" /></symbol>
+        <symbol id="wave" viewBox="0 0 24 24"><path d="M2 12h4l3-7 5 14 3-7h5" /></symbol>
+        <symbol id="rows-icon" viewBox="0 0 24 24">
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <path d="M3 9h18M3 14h18" />
+        </symbol>
+        <symbol id="chart-icon" viewBox="0 0 24 24"><path d="M4 19V9m5 10V5m5 14v-7m5 7V3" /></symbol>
+        <symbol id="columns-icon" viewBox="0 0 24 24">
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <path d="M9 4v16m6-16v16" />
+        </symbol>
+        <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5" /></symbol>
+        <symbol id="plug" viewBox="0 0 24 24">
+          <path d="m8 4 3 3m4-6 3 3m-1 1-8 8a4 4 0 0 1-6-6l4-4m-1 12-4 5" transform="translate(2 1)" />
+        </symbol>
+        <symbol id="server-icon" viewBox="0 0 24 24">
+          <rect x="3" y="3" width="18" height="7" rx="2" />
+          <rect x="3" y="14" width="18" height="7" rx="2" />
+          <path d="M7 6.5h1m-1 11h1" />
+        </symbol>
+        <symbol id="help-icon" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1.2-1.5 2.5m0 3h.01" />
+        </symbol>
+        <symbol id="globe" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="9" />
+          <ellipse cx="12" cy="12" rx="4" ry="9" />
+          <path d="M3 12h18" />
+        </symbol>
+        <symbol id="sliders" viewBox="0 0 24 24">
+          <path d="M3 7h9m5 0h4M3 17h4m5 0h9" />
+          <circle cx="14.5" cy="7" r="2.5" />
+          <circle cx="9.5" cy="17" r="2.5" />
+        </symbol>
+        <symbol id="arrow-down" viewBox="0 0 24 24"><path d="M12 4v16m-6-6 6 6 6-6" /></symbol>
+        <symbol id="close-icon" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18" /></symbol>
+      </defs>
+    </svg>
+    <a class="skip-link" href="#explorer" data-i18n>Skip to logs</a>
+    <header class="topbar">
+      <a href="#explorer" class="topbar-brand" aria-label="Logline">
+        <svg class="brand-mark" aria-hidden="true"><use href="#brand" /></svg><span class="brand-name">Logline</span>
+      </a>
+      <div class="topbar-actions">
+        <button class="btn connect" id="connection">
+          <svg class="icon" aria-hidden="true"><use href="#plug" /></svg
+          ><span data-label data-i18n>Connect server</span>
+        </button>
+      </div>
+    </header>
+    <aside class="sidebar" id="workspace-sidebar" aria-label="Workspace navigation">
+      <nav class="sidebar-nav" aria-label="Workspace">
+        <div class="nav-section">
+          <h2 class="sidebar-heading" data-i18n>Workspace</h2>
+          <a
+            class="nav-item current"
+            href="#explorer"
+            aria-label="Log explorer"
+            title="Log explorer"
+            aria-current="page"
+          >
+            <svg class="icon" aria-hidden="true"><use href="#terminal" /></svg><span data-i18n>Log explorer</span>
+          </a>
+          <button type="button" class="nav-item" id="saved-views" aria-label="Saved views" title="Saved views">
+            <svg class="icon" aria-hidden="true"><use href="#bookmark" /></svg><span data-i18n>Saved views</span>
+          </button>
+        </div>
+        <div class="nav-section shortcuts">
+          <h2 class="sidebar-heading" data-i18n>Quick filters</h2>
+          <button class="nav-item" data-quick-level="ERROR" aria-label="Errors" title="Errors" aria-pressed="false">
+            <svg class="icon" aria-hidden="true"><use href="#error-icon" /></svg><span data-i18n>Errors</span>
+          </button>
+          <button class="nav-item" data-quick-level="WARN" aria-label="Warnings" title="Warnings" aria-pressed="false">
+            <svg class="icon" aria-hidden="true"><use href="#warning-icon" /></svg><span data-i18n>Warnings</span>
+          </button>
+          <button
+            class="nav-item"
+            data-quick-level="DEBUG"
+            aria-label="Debug logs"
+            title="Debug logs"
+            aria-pressed="false"
+          >
+            <svg class="icon" aria-hidden="true"><use href="#debug-icon" /></svg><span data-i18n>Debug logs</span>
+          </button>
+        </div>
+      </nav>
+      <div class="sidebar-footer">
+        <button class="nav-item" id="preferences" aria-label="Display settings" title="Display settings">
+          <svg class="icon" aria-hidden="true"><use href="#globe" /></svg><span data-i18n>Display settings</span>
+        </button>
+        <button class="nav-item" id="guide" aria-label="Explorer guide" title="Explorer guide">
+          <svg class="icon" aria-hidden="true"><use href="#help-icon" /></svg><span data-i18n>Explorer guide</span>
+        </button>
+        <button
+          class="nav-item"
+          id="collapse-sidebar"
+          aria-label="Collapse sidebar"
+          title="Collapse sidebar"
+          aria-expanded="true"
+          aria-controls="workspace-sidebar"
+        >
+          <svg class="icon" aria-hidden="true"><use href="#collapse-icon" /></svg
+          ><span data-i18n>Collapse sidebar</span>
+        </button>
+      </div>
+    </aside>
+    <main id="explorer" tabindex="-1">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <span data-i18n>Workspace</span><span class="slash" aria-hidden="true">/</span
+        ><strong aria-current="page" data-i18n>Log explorer</strong>
+      </nav>
+      <div class="page-head page-heading">
+        <div class="heading-identity">
+          <h1 data-i18n>Log explorer</h1>
+          <div class="workspace-caption">
+            <span id="workspace-name" data-i18n>Demo workspace</span><span aria-hidden="true"> · </span
+            ><span id="workspace-status" data-i18n>Sample data</span>
+          </div>
+        </div>
+        <div class="page-actions">
+          <button class="btn icon-btn" id="refresh" title="Refresh logs" aria-label="Refresh logs">
+            <svg class="icon"><use href="#refresh-icon" /></svg>
+          </button>
+          <button class="btn live" id="live" aria-pressed="false">
+            <span class="live-dot"></span><span data-label data-i18n>Live</span>
+          </button>
+        </div>
+      </div>
+      <section class="filters" aria-label="Query filters">
+        <div class="filter-row">
+          <div class="scope-controls">
+            <label class="select-wrap"
+              ><svg class="icon"><use href="#box" /></svg
+              ><select id="project" aria-label="Project">
+                <option value="" data-i18n>All projects</option></select
+              ><svg class="caret"><use href="#down" /></svg
+            ></label>
+            <label class="select-wrap"
+              ><svg class="icon"><use href="#layers" /></svg
+              ><select id="environment" aria-label="Environment">
+                <option value="" data-i18n>All environments</option></select
+              ><svg class="caret"><use href="#down" /></svg
+            ></label>
+          </div>
+          <label class="select-wrap time-filter"
+            ><svg class="icon"><use href="#clock" /></svg
+            ><select id="period" aria-label="Time range">
+              <option value="15m" data-i18n>Last 15 minutes</option>
+              <option value="1h" selected data-i18n>Last hour</option>
+              <option value="6h" data-i18n>Last 6 hours</option>
+              <option value="24h" data-i18n>Last 24 hours</option>
+              <option value="7d" data-i18n>Last 7 days</option>
+              <option value="30d" data-i18n>Last 30 days</option></select
+            ><svg class="caret"><use href="#down" /></svg
+          ></label>
+          <div class="attribute-search">
+            <form id="search-form" role="search">
+              <svg class="icon" aria-hidden="true"><use href="#search-icon" /></svg>
+              <div class="query-inputs">
+                <div id="attribute-chips" class="attribute-chips"></div>
+                <input
+                  id="search"
+                  dir="auto"
+                  type="search"
+                  aria-label="Search logs"
+                  placeholder="Search messages or attributes…"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+              </div>
+              <kbd aria-hidden="true">/</kbd
+              ><button type="submit" class="search-run" title="Run search" aria-label="Run search">↵</button>
+            </form>
+            <div id="attribute-popup" class="attribute-popup" hidden></div>
+          </div>
+          <button class="btn primary save-query" id="save-view">
+            <svg class="icon" aria-hidden="true"><use href="#bookmark" /></svg><span data-i18n>Save view</span>
+          </button>
+        </div>
+      </section>
+      <div id="status" role="status" aria-live="polite"></div>
+      <section class="panel volume-panel" aria-labelledby="volume-title">
+        <div class="volume-head">
+          <div>
+            <h2 id="volume-title" data-i18n>Log volume</h2>
+            <div class="volume-number"><strong id="total-count">—</strong><span data-i18n>events</span></div>
+          </div>
+          <div class="chart-meta">
+            <span class="bucket-size" id="bucket-size"></span>
+            <span id="chart-hint" data-i18n>Drag to select a time range</span>
+          </div>
+        </div>
+        <div id="chart" aria-label="Log volume over time" aria-describedby="chart-hint"></div>
+        <div id="chart-times"></div>
+      </section>
+      <section class="panel table-panel" aria-label="Query results">
+        <div class="table-toolbar">
+          <div class="mode-switch" role="group" aria-label="Result type">
+            <button id="mode-logs" aria-pressed="true">
+              <svg class="icon"><use href="#rows-icon" /></svg><span data-i18n>Logs</span></button
+            ><button id="mode-groups" aria-pressed="false">
+              <svg class="icon"><use href="#chart-icon" /></svg><span data-i18n>Aggregates</span>
+            </button>
+          </div>
+          <div class="table-actions">
+            <select id="group-field" aria-label="Group by" hidden></select>
+            <label class="table-select"
+              ><svg class="icon"><use href="#sliders" /></svg
+              ><select id="severity" aria-label="Severity">
+                <option value="" data-i18n>All levels</option>
+                <option value="ERROR" data-i18n>Error</option>
+                <option value="WARN" data-i18n>Warn</option>
+                <option value="LOG" data-i18n>Log</option>
+                <option value="DEBUG" data-i18n>Debug</option>
+                <option value="TRACE" data-i18n>Trace</option></select
+              ><svg class="caret"><use href="#down" /></svg
+            ></label>
+            <button class="btn quiet" id="columns" aria-label="Columns" title="Columns">
+              <svg class="icon"><use href="#columns-icon" /></svg><span data-i18n>Columns</span>
+            </button>
+            <button class="btn quiet" id="export" aria-label="Export" title="Export">
+              <svg class="icon"><use href="#download" /></svg><span data-i18n>Export</span>
+            </button>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table id="results-table">
+            <thead>
+              <tr id="logs-head"></tr>
+            </thead>
+            <tbody id="logs-body"></tbody>
+          </table>
+        </div>
+        <footer class="pager">
+          <span id="result-count"></span>
+          <div id="page-controls">
+            <span id="page-info"></span
+            ><button class="btn icon-btn" id="previous" aria-label="Previous page">
+              <svg class="icon flip"><use href="#chevron" /></svg></button
+            ><button class="btn icon-btn" id="next" aria-label="Next page">
+              <svg class="icon"><use href="#chevron" /></svg>
+            </button>
+          </div>
+        </footer>
+      </section>
+    </main>
+    <dialog id="panel" aria-label="Explorer options"><div id="panel-content"></div></dialog>
+    <dialog id="guide-panel" aria-labelledby="guide-title">
+      <div class="dialog-header">
+        <h2 id="guide-title" data-i18n>Explorer guide</h2>
+        <form method="dialog"><button class="btn icon-btn" aria-label="Close guide">×</button></form>
+      </div>
+      <div class="dialog-body">
+        <h3 data-i18n>Search your events</h3>
+        <p data-i18n>
+          Choose an attribute to see recent values, or type message text and press Enter. Select several values to match
+          any of them.
+        </p>
+        <code>level:ERROR timeout</code>
+        <p data-i18n>Use project, environment and time filters to narrow the chart and results together.</p>
+        <p data-i18n>
+          Drag across the log volume chart in either direction to select a fixed time range. Press Escape before
+          releasing to cancel. To return to a rolling window, choose a preset such as Last hour in the time filter.
+        </p>
+        <h3 data-i18n>Investigate a log</h3>
+        <p data-i18n>
+          Open a row to inspect its attributes or find events from the same trace or session. Use an attribute’s menu to
+          group by its value or add a column. In Aggregates, select View logs to inspect the events counted in a group.
+        </p>
+        <h3 data-i18n>Connect your server</h3>
+        <p data-i18n>
+          The demo uses synthetic records. To explore your projects, choose Connect server and enter a personal access
+          token with logs:read access.
+        </p>
+      </div>
+    </dialog>
+    <noscript>The log explorer needs JavaScript to query and display events.</noscript>
+  </body>
+</html>

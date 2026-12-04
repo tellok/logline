@@ -1,0 +1,8 @@
+# Apply with -f compose.yml -f compose.split.yml. A host TLS proxy can forward public ingestion to 4318.
+services:
+  server:
+    environment:
+      MANAGEMENT_HOST: 0.0.0.0
+      MANAGEMENT_PORT: '4319'
+    ports:
+      - '127.0.0.1:${LOGLINE_MANAGEMENT_PORT:-4319}:4319'

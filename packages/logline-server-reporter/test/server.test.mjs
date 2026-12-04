@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { configureLogline, ERROR, resetLoglineConfig } from 'logline';
 import { createLoglineServerReporter } from 'logline-server-reporter';
 
@@ -52,7 +53,13 @@ test(
       const result = await reporter.flush({ timeout: 5000 });
       assert.equal(result.accepted, 1, JSON.stringify(result));
       const query = { query: { projectIds: [projectId] } };
-      const { items } = await api('explorer/rows', 'POST', reader, query, 200);
+      // A durable acknowledgement may precede the worker's query-store commit.
+      let { items } = await api('explorer/rows', 'POST', reader, query, 200);
+      const deadline = Date.now() + 5000;
+      while (!items.length && Date.now() < deadline) {
+        await delay(25);
+        ({ items } = await api('explorer/rows', 'POST', reader, query, 200));
+      }
       assert.equal(items.length, 1);
       assert.match(items[0].message, /Checkout failed/);
       assert.equal(items[0].id, items[0].eventId);

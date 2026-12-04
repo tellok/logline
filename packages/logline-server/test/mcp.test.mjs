@@ -1,3 +1,4 @@
+import { waitFor } from './wait-for.mjs';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -236,13 +237,17 @@ test(
       context: { environment: 'test', traceId: 'synthetic-trace', sessionId: 'synthetic-session' },
       level,
     }));
-    await request('/api/v1/logs', { token: ingestKey, body: { projectId, events } });
+    await request('/api/v1/logs', { status: 202, token: ingestKey, body: { projectId, events } });
     const absolute = {
       ...query,
       range: { start: new Date(timestamp - 60000).toISOString(), end: new Date(timestamp + 60000).toISOString() },
     };
     const args = { query: absolute, columns: ['eventId', 'message'], limit: 5 };
-    const rows = await invoke('rows', args);
+    const rows = await waitFor(
+      () => invoke('rows', args),
+      (result) => result.items.length === 1,
+      'The matching event should be visible through MCP',
+    );
     assert.deepEqual(rows, await request('/api/v1/explorer/rows', { token: pat, body: args }));
     assert.equal(rows.items.length, 1);
     assert.equal(rows.items[0].message, 'Upstream Timeout');
@@ -280,8 +285,13 @@ test(
       message: 'x'.repeat(60000),
       context: { environment: 'synthetic-padding' },
     }));
-    await request('/api/v1/logs', { token: ingestKey, body: { projectId, events: padded } });
+    await request('/api/v1/logs', { status: 202, token: ingestKey, body: { projectId, events: padded } });
     const filter = { projectIds: [projectId], where: { field: 'environment', op: 'eq', value: 'synthetic-padding' } };
+    await waitFor(
+      () => invoke('rows', { query: filter, columns: ['eventId'] }),
+      (result) => result.items.length === padded.length,
+      'All padded fixtures should reach the query store',
+    );
     const oversized = (await mcp(call('rows', { query: filter }))).result;
     assert.equal(oversized.isError, true);
     assert.match(oversized.content[0].text, /512 KiB/);

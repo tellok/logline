@@ -54,7 +54,23 @@ export async function migrate(db) {
     );
     const { rows } = await client.query('SELECT version FROM logline_schema_versions ORDER BY version DESC LIMIT 1');
     const version = rows[0]?.version ?? 0;
-    if (version === 3) return;
+    const backfillBuckets = () =>
+      client.query(
+        `INSERT INTO project_level_buckets (project_id, bucket_ms, level, slot, event_count)
+         SELECT project_id, timestamp_ms - (timestamp_ms % 60000), level, 0, count(*)
+         FROM log_events
+         GROUP BY project_id, 2, level
+         ON CONFLICT (project_id, bucket_ms, level, slot) DO UPDATE SET event_count = excluded.event_count`,
+      );
+    if (version === 3) {
+      const {
+        rows: [{ ready }],
+      } = await client.query("SELECT to_regclass('project_level_buckets') IS NOT NULL AS ready");
+      if (ready) return;
+      await client.query(migrations[1]);
+      await backfillBuckets();
+      return;
+    }
     if (![0, 1, 2].includes(version)) throw Error('Unsupported database schema version');
     if (version === 1) {
       // Keep events, original payloads and identities; the old envelope's service label is retired.
@@ -88,6 +104,7 @@ export async function migrate(db) {
     // Historical records predate key attribution. Do not infer or backfill an identity.
     if (version === 1)
       await client.query('ALTER TABLE log_events ADD COLUMN ingest_key_id uuid REFERENCES project_keys(key_id)');
+    if (version >= 1) await backfillBuckets();
     await client.query('INSERT INTO logline_schema_versions (version) VALUES (3)');
   });
 }

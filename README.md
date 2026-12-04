@@ -74,6 +74,8 @@ const result = await withScope(async (scope) => {
 
 ## Upload to your own server
 
+The server returns HTTP 202 after durable raw receipt. Events become queryable after a background batch commits. [Ingestion protocol and capacity settings](./docs/server-ingestion.md)
+
 Install `logline-server-reporter@beta` alongside the matching `logline@beta` release. The reporter is optional: importing Logline alone sends nothing. Configure one reporter per destination using a project DSN. This example runs in a trusted application process:
 
 ```ts
@@ -87,9 +89,11 @@ const reporter = createLoglineServerReporter({
 configureLogline({ plugins: [reporter] });
 ```
 
+Open the built-in Logs Explorer at `/ui/` on your Logline server to search events, chart volume by severity and inspect a single log. Default Compose serves the UI at `http://127.0.0.1:4318/ui/`. To accept public uploads and keep reads on a private listener, use the [split deployment examples](./docs/server-operations.md#separate-public-ingestion-from-management). Connect with a personal access token that has `logs:read` and access to the project. See the [browser walkthrough](./docs/server-explorer.md#use-the-web-ui).
+
 For terminal queries, use the [Logline Server CLI](./docs/cli.md) with a personal access token. `logline-server-cli log list` formats logs for reading by default, and `--raw` writes the original API response.
 
-Create a project ingestion key in the admin API, then construct `https://<key>@<host>[/prefix]/<project-uuid>`. The DSN can only submit events to that project; it belongs to the project, not a member. A browser DSN is public: anyone who copies it can submit events. Use a separate key for your backend, and generate trusted audit events there. Browser uploads from any origin are accepted by default; set `LOGLINE_INGEST_ORIGINS` on the server to restrict them to exact origins. There is no implicit hosted endpoint, durable client queue, or upload of IndexedDB history. See the [reporting contract](./docs/reporting.md), [ingestion API](./docs/server-ingestion.md), [administration](./docs/server-admin.md), [Logs Explorer](./docs/server-explorer.md), [MCP tools](./docs/server-mcp.md), and [deployment and performance guide](./docs/server-operations.md).
+Create a project ingestion key in the admin API, then construct `https://<key>@<host>[/prefix]/<project-uuid>`. The DSN can only submit events to that project; it belongs to the project, not a member. A browser DSN is public: anyone who copies it can submit events. Use a separate key for your backend, and generate trusted audit events there. Browser uploads from any origin are accepted by default; set `LOGLINE_INGEST_ORIGINS` on the server to restrict them to exact origins. There is no implicit hosted endpoint or upload of IndexedDB diagnostic history; an optional `ReportingStorage` outbox can persist unacknowledged reporting entries across reloads. See the [reporting contract](./docs/reporting.md), [ingestion API](./docs/server-ingestion.md), [administration](./docs/server-admin.md), [Logs Explorer](./docs/server-explorer.md), [MCP tools](./docs/server-mcp.md), and [deployment and performance guide](./docs/server-operations.md).
 
 The MCP endpoint exposes read-only tools such as `logline_server_rows`. Use `logline_server_fields` to discover column paths for projected results, or omit `columns` for complete events.
 Clients that support the MCP Skills extension can [discover and load the two bundled Skills](./docs/server-mcp.md#investigation-skill).

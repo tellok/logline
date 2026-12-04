@@ -127,7 +127,7 @@ test(
     const body = { projectId, events: [event] };
     assert.equal((await post('logs', key, body, 'https://unlisted.example.org')).status, 403);
     const accepted = await post('logs', key, body, site);
-    assert.equal(accepted.status, 200);
+    assert.equal(accepted.status, 202);
     assert.equal(accepted.headers.get('access-control-allow-origin'), site);
     assert.deepEqual((await accepted.json()).acceptedEventIds, [event.id]);
   },
