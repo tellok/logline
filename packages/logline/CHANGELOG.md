@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.0-beta.3
+
+### Minor Changes
+
+- 93fe570: Acknowledge durable raw uploads with HTTP 202 via per-project coalesced intake segments, batch final PostgreSQL writes and derived severity rollups in the background, accept optional gzip-compressed uploads, and expose recovery and backpressure controls. Add configurable SDK overflow, rate limiting, deduplication, lifecycle flush and optional persistent retry outbox storage.
+
+### Patch Changes
+
+- 93fe570: Document how to connect to the self-hosted server’s built-in Logs Explorer, filter logs and inspect individual events in the bundled guides and Skills.
+- 93fe570: Setting `MANAGEMENT_PORT` now gives Logline Server separate listeners for public ingestion and private management. Existing deployments keep their single listener by default. Compose and Kubernetes examples cover switching the Explorer, CLI and MCP to the management endpoint.
+
 ## 2.0.0-beta.2
 
 ### Minor Changes

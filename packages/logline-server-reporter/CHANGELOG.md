@@ -1,5 +1,18 @@
 # Logline server reporter
 
+## 2.0.0-beta.3
+
+### Minor Changes
+
+- 93fe570: Acknowledge durable raw uploads with HTTP 202 via per-project coalesced intake segments, batch final PostgreSQL writes and derived severity rollups in the background, accept optional gzip-compressed uploads, and expose recovery and backpressure controls. Add configurable SDK overflow, rate limiting, deduplication, lifecycle flush and optional persistent retry outbox storage.
+
+### Patch Changes
+
+- Updated dependencies [93fe570]
+- Updated dependencies [93fe570]
+- Updated dependencies [93fe570]
+  - logline@2.0.0-beta.3
+
 ## 2.0.0-beta.2
 
 ### Patch Changes
