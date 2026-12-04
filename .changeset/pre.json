@@ -4,13 +4,18 @@
   "initialVersions": {
     "logline": "1.1.5",
     "logline-server": "2.0.0-beta.0",
-    "logline-server-reporter": "2.0.0-beta.0"
+    "logline-server-reporter": "2.0.0-beta.0",
+    "logline-server-cli": "2.0.0-beta.0"
   },
   "changesets": [
+    "browser-log-explorer",
     "documentation-pages",
+    "durable-batched-ingestion",
     "event-tags",
     "first-v2-beta",
+    "logline-server-cli",
     "self-hosted-reporting",
+    "separate-server-listeners",
     "vite-build-log-enable",
     "vite5-compatibility",
     "vite8-native-optimizer",

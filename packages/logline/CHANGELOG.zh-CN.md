@@ -1,5 +1,11 @@
 # 变更记录
 
+## 2.0.0-beta.3
+
+- 更新随包提供的文档和 Skill，介绍如何连接自托管服务内置的日志浏览器，筛选日志并查看事件详情。
+- 日志上报经按项目合并的持久化分段接收后返回 HTTP 202，后台批量写入查询库并维护分钟级派生聚合，支持可选 gzip 压缩上传、积压监控、故障恢复及重放。SDK 新增溢出策略、限速、去重、生命周期刷新及可选离线重试发件箱存储。
+- Logline Server 新增双监听模式：设置 MANAGEMENT_PORT 即可分开公网上报与私有管理流量，未配置时仍沿用原来的单监听。Compose 和 Kubernetes 示例说明如何将 Explorer、CLI 和 MCP 迁移至管理端口。
+
 ## 2.0.0-beta.2
 
 - Vite 构建新增 enable 和 VITE_LOGLINE_ENABLE 开关，设为 false 可移除所有可识别的 Logline 调用，包括 ERROR。
