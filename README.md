@@ -128,6 +128,8 @@ export default defineConfig({
 
 The minimum build level is resolved from the explicit `level`, process `VITE_LOG_LEVEL`, Vite `.env*` files, then `LOG`. Prefixes are injected for string literals and template literals. npm dependencies receive their installed package name and published artifact location; application namespaces do not override dependency attribution.
 
+With `sourcemapRetrack` enabled, application coordinates come from the original file or a sourcemap that reaches it. Logline checks the mapped line against the local source. A virtual script needs matching embedded source, while a named file without embedded content can be checked against the call itself. A generated wrapper name is omitted unless its name maps back to that file. When a transform loses the original position, a call in `Example.vue` gets the prefix `[Example.vue]` and Vite warns once per affected file per build. You can keep `build.sourcemap` set to `false`.
+
 The Vite peer range is `^5.2.8 || ^6.2.1 || ^7.0.0 || ^8.0.0`. Higher Vite versions also require a compatible Node.js version. Development dependency attribution uses native Rolldown transforms on Vite 8 and esbuild hooks on Vite 5/6/7; no optimizer configuration is required. CI tests packed-package consumers against the latest release of each supported Vite major (5–8).
 
 ### Keep logs locally and strip them in CI
