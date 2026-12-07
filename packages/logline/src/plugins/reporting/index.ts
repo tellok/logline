@@ -99,6 +99,7 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     lastFailure = reason;
   };
   const storage = config.storage;
+  let hydrating = storage !== undefined;
   const pendingPuts = new Map<string, ReportingPersistedEntry>();
   const pendingRemoves = new Set<string>();
   let storageSyncScheduled = false;
@@ -193,7 +194,7 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     for (const flush of flushes) {
       if (entry.seq > flush.cutoff) continue;
       flush.counts[outcome === 'overflow' ? 'discarded' : outcome]++;
-      if (--flush.counts.remaining === 0) flush.finish(false);
+      if (--flush.counts.remaining === 0 && !hydrating) flush.finish(false);
     }
     if (!entries.size) {
       lifecycle?.stop();
@@ -372,9 +373,14 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     else pump(); // A browser can freeze the page as soon as the handler returns.
   }
 
-  let hydrating: Promise<void> | undefined;
+  function finishHydration() {
+    hydrating = false;
+    for (const flush of flushes) {
+      if (!flush.counts.remaining) flush.finish(false);
+    }
+  }
   if (storage) {
-    hydrating = storage
+    void storage
       .load()
       .then((loaded) => {
         if (disposed || !Array.isArray(loaded) || !loaded.length) return;
@@ -430,6 +436,8 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
           if (staleIds.length) notify();
           return;
         }
+        // Restored entries predate every live cutoff, including flushes started during load().
+        for (const flush of flushes) flush.counts.remaining += restored.length;
         const current = [...entries.entries()];
         entries.clear();
         for (const entry of restored) {
@@ -449,9 +457,7 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
         fail('Storage failed');
         notify();
       })
-      .finally(() => {
-        hydrating = undefined;
-      });
+      .finally(finishHydration);
   }
 
   function makeRoom(size: number) {
@@ -561,39 +567,24 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     flush({ timeout = 30_000 } = {}) {
       if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > MAX_TIMER)
         throw new RangeError('Invalid flush timeout');
-      if (timeout && (entries.size || hydrating) && flushes.size >= config.maxFlushWaiters)
+      const counts = { accepted: 0, rejected: 0, expired: 0, discarded: 0, remaining: entries.size };
+      const pending = hydrating || entries.size > 0;
+      if (!timeout || !pending) return Promise.resolve({ ...counts, timedOut: pending });
+      if (flushes.size >= config.maxFlushWaiters)
         return Promise.reject(new RangeError('Reporting flush waiter limit reached'));
-      const startFlush = (remainingBudget: number) =>
-        new Promise<ReportingFlushResult>((resolve) => {
-          const counts = { accepted: 0, rejected: 0, expired: 0, discarded: 0, remaining: entries.size };
-          if (!entries.size || remainingBudget <= 0) return resolve({ ...counts, timedOut: entries.size > 0 });
-          const flush: Flush = {
-            cutoff: seq,
-            counts,
-            finish(timedOut) {
-              clearTimeout(timeoutTimer);
-              flushes.delete(flush);
-              resolve({ ...counts, timedOut });
-            },
-          };
-          flushes.add(flush);
-          const timeoutTimer = setTimeout(() => flush.finish(true), remainingBudget);
-          wake(Date.now());
-        });
-      const pendingHydration = hydrating;
-      if (!pendingHydration || !timeout) return startFlush(timeout);
-      const startedAt = Date.now();
       return new Promise<ReportingFlushResult>((resolve) => {
-        let settled = false;
-        const hydrateTimer = setTimeout(() => {
-          settled = true;
-          resolve({ accepted: 0, rejected: 0, expired: 0, discarded: 0, remaining: entries.size, timedOut: true });
-        }, timeout);
-        void pendingHydration.finally(() => {
-          if (settled) return;
-          clearTimeout(hydrateTimer);
-          resolve(startFlush(Math.max(0, timeout - (Date.now() - startedAt))));
-        });
+        const flush: Flush = {
+          cutoff: seq,
+          counts,
+          finish(timedOut) {
+            clearTimeout(timeoutTimer);
+            flushes.delete(flush);
+            resolve({ ...counts, timedOut });
+          },
+        };
+        flushes.add(flush);
+        const timeoutTimer = setTimeout(() => flush.finish(true), timeout);
+        if (entries.size) wake(Date.now());
       });
     },
     pause() {
@@ -608,6 +599,7 @@ export function createReportingLoggingPlugin(options: ReportingOptions): Reporti
     dispose() {
       if (disposed) return;
       disposed = true;
+      finishHydration();
       clearTimeout(timer);
       for (const [controller, request] of requests) {
         clearTimeout(request.timer);
