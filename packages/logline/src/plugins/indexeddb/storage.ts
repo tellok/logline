@@ -238,9 +238,9 @@ const queryLogs = async (
   }
 
   return new Promise((resolve, reject) => {
-    const level = query?.level && LOG_LEVEL_INDEX[query.level];
+    const level = query?.level ? LOG_LEVEL_INDEX[query.level] : undefined;
     // Equal index keys are ordered by primary key, including sequence and collision suffixes.
-    const indexedLevel = store.indexNames.contains('level') ? level : undefined;
+    const indexedLevel = typeof level === 'number' && store.indexNames.contains('level') ? level : undefined;
     const request =
       indexedLevel === undefined
         ? store.openCursor(range, 'prev')

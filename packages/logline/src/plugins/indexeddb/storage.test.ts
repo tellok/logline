@@ -355,6 +355,8 @@ describe('createIndexedDBLoggingPlugin', () => {
       expect(advance.mock.calls.length).toBeLessThanOrEqual(3);
       expect(await plugin.getLogs(1, { level: 'TRACE', from: 11, to: 30 })).toEqual([]);
       expect(await plugin.getLogs(0, { level: 'TRACE' })).toEqual([]);
+      const clearedFilter = Object.fromEntries(new URLSearchParams('level='));
+      expect(await plugin.getLogs(2, clearedFilter)).toEqual(await plugin.getLogs(2));
     } finally {
       advance.mockRestore();
       plugin.dispose();
