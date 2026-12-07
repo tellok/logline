@@ -7,6 +7,7 @@ import {
   createReportingLoggingPlugin,
   type ReportingOptions,
   type ReportingEvent,
+  type ReportingPersistedEntry,
   type ReportingSendResult,
 } from './index';
 
@@ -488,6 +489,61 @@ describe('reporting through ordinary logger dispatch', () => {
     accept(requests[1]);
     await advance();
     await expect(drain).resolves.toMatchObject({ accepted: 2, rejected: 1, remaining: 0 });
+  });
+
+  test('a flush during outbox loading accounts for live settlements and restored entries at its own cutoff', async () => {
+    let load!: (entries: readonly ReportingPersistedEntry[]) => void;
+    const { plugin, requests } = destination({
+      storage: {
+        load: () =>
+          new Promise((resolve) => {
+            load = resolve;
+          }),
+        put: async () => {},
+        remove: async () => {},
+        clear: async () => {},
+      },
+      maxBatchEvents: 1,
+      maxConcurrentBatches: 3,
+      maxFlushWaiters: 2,
+    });
+    configureLogline({ plugins: [plugin] });
+    LOG('before');
+    const first = plugin.flush({ timeout: 500 });
+    LOG('between');
+    const second = plugin.flush({ timeout: 500 });
+    await expect(plugin.flush({ timeout: 500 })).rejects.toThrow(RangeError);
+    await advance();
+    accept(requests[0]);
+    await advance();
+    const now = Date.now();
+    load([{ event: { id: 'saved', level: 'LOG', timestamp: now, message: 'restored' }, created: now, attempts: 0 }]);
+    await advance();
+    expect(requests.map((r) => r.batch[0].message)).toEqual(['before', 'between', 'restored']);
+    accept(requests[2]);
+    await advance();
+    await expect(first).resolves.toMatchObject({ accepted: 2, remaining: 0, timedOut: false });
+    accept(requests[1]);
+    await expect(second).resolves.toMatchObject({ accepted: 3, remaining: 0, timedOut: false });
+  });
+
+  test('a stalled outbox read releases flush waiters on timeout or disposal', async () => {
+    const { plugin } = destination({
+      storage: {
+        load: () => new Promise(() => {}),
+        put: async () => {},
+        remove: async () => {},
+        clear: async () => {},
+      },
+      maxFlushWaiters: 1,
+    });
+    const timed = plugin.flush({ timeout: 10 });
+    await expect(plugin.flush({ timeout: 0 })).resolves.toMatchObject({ remaining: 0, timedOut: true });
+    await advance(10);
+    await expect(timed).resolves.toMatchObject({ remaining: 0, timedOut: true });
+    const later = plugin.flush({ timeout: 500 });
+    plugin.dispose();
+    await expect(later).resolves.toMatchObject({ remaining: 0, timedOut: false });
   });
 
   test('excess flush waiters fail immediately without allocating timers or disturbing existing cutoffs', async () => {
