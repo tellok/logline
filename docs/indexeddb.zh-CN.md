@@ -116,6 +116,8 @@ console.table(databaseNames);
 
 直接从 IndexedDB 获取最近的日志记录，无需持有插件实例。
 
+查询按时间倒序返回匹配记录，包含 `from` 和 `to` 两个端点。指定 `level` 时，通过已有的等级索引读取对应的记录。
+
 返回的每条记录包含毫秒时间戳形式的 `id`、`level`、`message`，以及在日志调用或全局配置中设置过的 `tags`。标签只是记录上的普通数据：本地查询保持时间序，不为标签建立索引。
 
 该函数和 `createIndexedDBLoggingPlugin()` 使用同一套数据库名解析规则，因此未显式命名的插件按 Vite base 写入后，独立 `getLogs()` 会查询同一个数据库。
@@ -131,7 +133,7 @@ import { getLogs } from 'logline/plugin/indexeddb';
 // 获取最近 50 条日志
 const logs = await getLogs(50);
 
-// 扫描数据库，直到获取满 50 条 ERROR 级别的日志（并非只在最近 50 条里找 ERROR）
+// 获取最近 50 条 ERROR 级别的日志
 const errorLogs = await getLogs(50, { level: 'ERROR' });
 
 console.table(logs);

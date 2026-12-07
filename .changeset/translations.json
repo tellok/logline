@@ -2,6 +2,7 @@
   "durable-batched-ingestion": "日志上报经按项目合并的持久化分段接收后返回 HTTP 202，后台批量写入查询库并维护分钟级派生聚合，支持可选 gzip 压缩上传、积压监控、故障恢复及重放。SDK 新增溢出策略、限速、去重、生命周期刷新及可选离线重试发件箱存储。",
   "separate-server-listeners": "Logline Server 新增双监听模式：设置 MANAGEMENT_PORT 即可分开公网上报与私有管理流量，未配置时仍沿用原来的单监听。Compose 和 Kubernetes 示例说明如何将 Explorer、CLI 和 MCP 迁移至管理端口。",
   "browser-log-explorer": "更新随包提供的文档和 Skill，介绍如何连接自托管服务内置的日志浏览器，筛选日志并查看事件详情。",
+  "indexeddb-level-lookups": "查询指定等级的本地日志时，使用已有的 IndexedDB 索引按时间倒序读取，并支持起止时间筛选。",
   "logline-server-cli": "新增 logline-server-cli，可用个人访问令牌查询自托管服务，默认以终端友好格式显示日志，并可输出原始 JSON。",
   "vite-build-log-enable": "Vite 构建新增 enable 和 VITE_LOGLINE_ENABLE 开关，设为 false 可移除所有可识别的 Logline 调用，包括 ERROR。",
   "event-tags": "端到端新增 Sentry 风格事件标签：支持全局与单次调用的扁平字符串标签、setTag/setTags/removeTag 命令式管理及 withScope 局部作用域，标签随 IndexedDB 记录与上报快照持久化，服务端 tags 列通过 GIN 索引覆盖所有标签对，日志查询支持按标签过滤与聚合，并按项目自动发现标签键、随保留期过期清理。",
