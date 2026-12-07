@@ -7,7 +7,7 @@ import MagicString, { type SourceMap as MagicStringSourceMap } from 'magic-strin
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SourceMapConsumer, type RawSourceMap } from 'source-map-js';
+import { SourceMapConsumer, type Position, type RawSourceMap } from 'source-map-js';
 import {
   defineConfig,
   loadEnv,
@@ -19,6 +19,7 @@ import {
 import { LOG_LEVELS, LOGLINE_MODULE_ID, LOGLINE_VITE_BASE_MARKER, type LogLevelName } from './core/constants';
 import { resolvePureCalls } from './core/logger';
 import { type IndexedDBLoggingOptions } from './plugins/indexeddb';
+import { applicationPositions, mappedPosition } from './vite-source-position';
 
 const { dirname, isAbsolute, relative, resolve } = path;
 const LOG_LEVEL_ENV_NAME = 'VITE_LOG_LEVEL';
@@ -515,30 +516,29 @@ const resolveFunctionKeyName = (key: t.Node): string | undefined => {
  * @param path AST path of the log call.
  * @returns Undefined for top-level calls or unnamed functions.
  */
-const getFunctionName = (path: NodePath): string | undefined => {
+const getFunctionKey = (path: NodePath): t.Node | undefined => {
   const func = path.getFunctionParent();
   if (!func) return undefined;
-  if (func.isFunctionDeclaration() && func.node.id) return func.node.id.name;
-  if (func.isFunctionExpression() && func.node.id) return func.node.id.name;
+  if ((func.isFunctionDeclaration() || func.isFunctionExpression()) && func.node.id) return func.node.id;
   const parent = func.parentPath;
   if ((func.isFunctionExpression() || func.isArrowFunctionExpression()) && parent) {
-    if (parent.isVariableDeclarator() && t.isIdentifier(parent.node.id)) return parent.node.id.name;
-    if (parent.isAssignmentExpression() && t.isIdentifier(parent.node.left)) return parent.node.left.name;
+    if (parent.isVariableDeclarator() && t.isIdentifier(parent.node.id)) return parent.node.id;
+    if (parent.isAssignmentExpression() && t.isIdentifier(parent.node.left)) return parent.node.left;
     if (
       parent.isAssignmentExpression() &&
       (t.isMemberExpression(parent.node.left) || t.isOptionalMemberExpression(parent.node.left))
     ) {
-      return resolveFunctionKeyName(parent.node.left.property);
+      return parent.node.left.property;
     }
     if (parent.isObjectProperty() || parent.isObjectMethod()) {
-      return resolveFunctionKeyName(parent.node.key);
+      return parent.node.key;
     }
     if (parent.isClassMethod() || parent.isClassPrivateMethod()) {
-      return resolveFunctionKeyName(parent.node.key);
+      return parent.node.key;
     }
   }
   if (func.isObjectMethod() || func.isClassMethod() || func.isClassPrivateMethod()) {
-    return resolveFunctionKeyName(func.node.key);
+    return func.node.key;
   }
   return undefined;
 };
@@ -675,6 +675,8 @@ const transformLoggingCode = (
     readonly macroEnabled: boolean;
     readonly includeFunctionName: boolean;
     readonly sourcemapRetrack: boolean;
+    readonly projectRoot?: string;
+    readonly warnUnverified?: () => void;
     readonly namespace?: string;
     readonly dropLevelSet: ReadonlySet<LogLevelName>;
   },
@@ -704,6 +706,7 @@ const transformLoggingCode = (
   if (!traverseFn) return undefined;
 
   let consumer: SourceMapConsumer | undefined;
+  let locateApplication: ReturnType<typeof applicationPositions> | undefined;
   if (needMacro && options.sourcemapRetrack && combinedMap) {
     try {
       consumer = new SourceMapConsumer(combinedMap);
@@ -730,31 +733,39 @@ const transformLoggingCode = (
 
     if (!needMacro) return;
     const [firstArg] = path.node.arguments;
-    if (!firstArg) return;
+    if (!t.isStringLiteral(firstArg) && !t.isTemplateLiteral(firstArg)) return;
 
-    // Read dependency function names from the published AST instead of tracing back to author source.
-    const fnName = options.includeFunctionName ? getFunctionName(path) : undefined;
-    let line = path.node.loc?.start.line;
-    let column = path.node.loc ? path.node.loc.start.column + 1 : undefined;
-
-    if (consumer && line && path.node.loc?.start.column !== undefined) {
-      const original = consumer.originalPositionFor({
-        column: path.node.loc.start.column,
-        line,
-      });
-      const canUseOriginal = !isNpmDependency || isSameArtifactSource(original.source, relPath);
-      if (canUseOriginal && typeof original.line === 'number') {
-        line = original.line;
-      }
-      if (canUseOriginal && typeof original.column === 'number') {
-        column = original.column + 1;
+    let point: Position | undefined = path.node.loc?.start;
+    let displayPath = relPath;
+    let functionKey = options.includeFunctionName ? getFunctionKey(path) : undefined;
+    if (point && options.sourcemapRetrack) {
+      if (isNpmDependency) {
+        const original = mappedPosition(consumer, point);
+        if (original && isSameArtifactSource(original.source, relPath)) point = original;
+      } else if (options.projectRoot) {
+        locateApplication ??= applicationPositions(id, code, options.projectRoot, consumer);
+        const original = locateApplication(point, code.slice(path.node.start ?? 0, path.node.end ?? 0));
+        point = original;
+        if (original) {
+          displayPath = resolveRelativePath(original.file, options.projectRoot);
+          // The compiler may have introduced an enclosing function such as Vue's setup().
+          if (
+            functionKey &&
+            (!functionKey.loc ||
+              locateApplication(functionKey.loc.start, code.slice(functionKey.start ?? 0, functionKey.end ?? 0), true)
+                ?.file !== original.file)
+          )
+            functionKey = undefined;
+        } else {
+          options.warnUnverified?.();
+        }
       }
     }
-    const lineSuffix = line ? `:${line}` : '';
-    const columnSuffix = line && column ? `:${column}` : '';
+    const coordinates = point ? `:${point.line}:${point.column + 1}` : '';
+    const fnName = point && functionKey ? resolveFunctionKeyName(functionKey) : undefined;
     const namespace = location.packageName ? `npm:${location.packageName}` : options.namespace;
     const tagPrefix = namespace ? `${namespace} ` : '';
-    const prefix = `[${tagPrefix}${relPath}${lineSuffix}${columnSuffix}${fnName ? ` ${fnName}` : ''}] `;
+    const prefix = `[${tagPrefix}${displayPath}${coordinates}${fnName ? ` ${fnName}` : ''}] `;
 
     if (t.isStringLiteral(firstArg)) {
       const message = location.packageName
@@ -1114,6 +1125,19 @@ export const loglineVitePlugin = (options: LoglineVitePluginOptions = {}): Plugi
   let projectRoot = process.cwd();
   let viteCacheDir = resolve(projectRoot, 'node_modules/.vite');
   let resolvedViteBase = '/';
+  const warnedSources = new Set<string>();
+  let warn = (message: string) => console.warn(message);
+  function warnUnverified(id: string) {
+    const file = normalizePath((id.startsWith('\0') ? id.slice(1) : id).split(/[?#]/, 1)[0]);
+    if (warnedSources.has(file)) return;
+    warnedSources.add(file);
+    const local = normalizePath(relative(projectRoot, resolve(projectRoot, file)));
+    const virtual = id.startsWith('\0') || (!isAbsolute(file) && /^[\w+.-]+:/.test(file));
+    const label = virtual || isAbsolute(local) || local.startsWith('../') ? path.basename(file) : local;
+    warn(
+      `[logline] Original source locations could not be verified for ${label}. Logs without a verified position will display filenames only.`,
+    );
+  }
   const htmlModuleEntries = new Set<string>();
   const moduleLocationResolver = createModuleLocationResolver(projectRoot);
   const optimizeDepsLoggingPlugin = createOptimizeDepsLoggingPlugin(
@@ -1122,6 +1146,9 @@ export const loglineVitePlugin = (options: LoglineVitePluginOptions = {}): Plugi
     () => resolvedViteBase,
   );
   const macroPlugin: OrderablePlugin = {
+    buildStart() {
+      warnedSources.clear();
+    },
     config: (existingConfig, env) => {
       isBuildCommand = env.command === 'build';
       projectRoot = resolveRoot(existingConfig.root);
@@ -1181,6 +1208,7 @@ export const loglineVitePlugin = (options: LoglineVitePluginOptions = {}): Plugi
     },
     configResolved: (resolved) => {
       projectRoot = resolved.root;
+      if (resolved.logger?.warn) warn = resolved.logger.warn.bind(resolved.logger);
       viteCacheDir = resolved.cacheDir || resolve(projectRoot, 'node_modules/.vite');
       resolvedViteBase = resolved.base || '/';
       moduleLocationResolver.setProjectRoot(projectRoot);
@@ -1210,8 +1238,14 @@ export const loglineVitePlugin = (options: LoglineVitePluginOptions = {}): Plugi
       if (isModuleInDirectory(id, viteCacheDir)) return undefined;
 
       const activeDropLevelSet: ReadonlySet<LogLevelName> = shouldHandleStrip ? dropLevelSet : new Set<LogLevelName>();
-      const map =
-        shouldHandleMacro && macroSourcemapRetrack ? normalizeToRawSourceMap(this.getCombinedSourcemap()) : undefined;
+      let map: RawSourceMap | undefined;
+      if (shouldHandleMacro && macroSourcemapRetrack) {
+        try {
+          map = normalizeToRawSourceMap(this.getCombinedSourcemap());
+        } catch {
+          // An upstream plugin may supply a malformed map or fail to combine its chain.
+        }
+      }
       const location = moduleLocationResolver.resolve(id);
       const result = transformLoggingCode(
         code,
@@ -1223,6 +1257,8 @@ export const loglineVitePlugin = (options: LoglineVitePluginOptions = {}): Plugi
           macroEnabled: shouldHandleMacro,
           namespace: macroNamespace,
           sourcemapRetrack: macroSourcemapRetrack,
+          projectRoot,
+          warnUnverified: () => warnUnverified(id),
         },
         map,
       );

@@ -4,8 +4,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SourceMapConsumer, type RawSourceMap } from 'source-map-js';
-import { build as viteBuild, type Plugin } from 'vite';
+import { SourceMapConsumer, SourceMapGenerator, type RawSourceMap } from 'source-map-js';
+import { build as viteBuild, normalizePath, type Plugin } from 'vite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HTML_INTEROP_DETACH_KEY } from './html-interop/html-interop-shared';
 import { LOGLINE_VITE_BASE_MARKER } from './core/constants';
@@ -147,6 +147,170 @@ const readRolldownPlugins = (config: unknown): { name: string; transform: unknow
   });
 };
 
+describe('application source positions', () => {
+  const imported = "import { LOG } from 'logline';";
+  const message = "LOG('hello', count);";
+  const template = 'LOG(`total ${count}`, count);';
+  const source = ['<script setup lang="ts">', imported, 'const count = 2;', message, template, '</script>'].join('\n');
+  const compiled = [
+    imported,
+    'export default {',
+    '  setup() {',
+    '    const count = 2;',
+    '',
+    '',
+    '    ' + message,
+    '    ' + template,
+    '  }',
+    '};',
+  ].join('\n');
+  const query = '?vue&type=script&setup=true&lang.ts';
+
+  function makeMap(target: string, firstLine: number, column: number, content?: string): RawSourceMap {
+    const map = new SourceMapGenerator();
+    for (let i = 0; i < 2; i++) {
+      map.addMapping({
+        generated: { line: 7 + i, column: 4 },
+        original: { line: firstLine + i, column },
+        source: target,
+      });
+    }
+    if (content !== undefined) map.setSourceContent(target, content);
+    return JSON.parse(map.toString()) as RawSourceMap;
+  }
+
+  async function fixture() {
+    const { root } = createFixture();
+    const id = normalizePath(join(root, 'src/Example.vue'));
+    mkdirSync(dirname(id), { recursive: true });
+    writeFileSync(id, '\uFEFF' + source.replaceAll('\n', '\r\n'));
+    const warn = vi.fn();
+    const plugin = findPlugin(loglineVitePlugin(), 'logline-pure-strip');
+    await invokeHook(plugin.configResolved, {}, [{ root, logger: { info: vi.fn(), warn } }]);
+    const run = async (map?: unknown, file = id, code = compiled) =>
+      readTransformedCode(await invokeHook(plugin.transform, { getCombinedSourcemap: () => map }, [code, file]));
+    return { root, id, warn, plugin, run };
+  }
+
+  it('omits intermediate positions and generated function names for both literal forms', async () => {
+    const f = await fixture();
+    const intermediate = makeMap(f.id + query, 7, 4, compiled);
+    const malformed = { ...intermediate, mappings: '!' };
+    const unrelated = { ...intermediate, mappings: 'AAAA' };
+    for (const map of [
+      undefined,
+      { version: '3' },
+      { ...intermediate, version: '99' },
+      malformed,
+      unrelated,
+      intermediate,
+      makeMap(f.id, 7, 4, compiled),
+      makeMap(f.id + query, 4, 0),
+      makeMap('\0virtual:component', 4, 0, source),
+    ]) {
+      const output = await f.run(map);
+      expect(output).toContain('LOG("[Example.vue] hello", count)');
+      expect(output).toContain('LOG(`[Example.vue] total ${count}`, count)');
+    }
+    // Intermediate JS can even contain the exact call on the same line as the SFC.
+    const coincidence = ['// compiled JS', '', '', message, template].join('\n');
+    expect(await f.run(makeMap(f.id, 4, 0, coincidence))).toContain('[Example.vue] hello');
+    expect(f.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains original positions through preprocessing, BOMs and line-ending changes', async () => {
+    const f = await fixture();
+    for (const map of [
+      makeMap(f.id + query, 4, 0, source),
+      makeMap('src/Example.vue', 4, 0, source.replace('const count = 2;', 'const count = 3;')),
+      makeMap('Example.vue', 4, 0),
+    ]) {
+      const output = await f.run(map);
+      expect(output).toContain('LOG("[Example.vue:4:1] hello", count)');
+      expect(output).toContain('LOG(`[Example.vue:5:1] total ${count}`, count)');
+    }
+    const external = join(dirname(f.id), 'business.ts');
+    writeFileSync(external, [message, template].join('\n'));
+    expect(await f.run(makeMap('./business.ts', 1, 0))).toContain('[business.ts:1:1] hello');
+    expect(f.warn).not.toHaveBeenCalled();
+    writeFileSync(external, "LOG('other', count);");
+    expect(await f.run(makeMap('./business.ts', 1, 0))).toContain('[Example.vue] hello');
+  });
+
+  it('warns once per affected physical file per build and preserves direct source positions', async () => {
+    const f = await fixture();
+    const other = normalizePath(join(f.root, 'another/Example.vue'));
+    mkdirSync(dirname(other), { recursive: true });
+    writeFileSync(other, source);
+    await f.run();
+    await f.run(undefined, f.id + query);
+    await f.run(undefined, other);
+    const plain = join(f.root, 'main.ts');
+    const code = [imported, 'function submit(count: number) {', '  ' + message, '}'].join('\n');
+    writeFileSync(plain, code);
+    expect(await f.run(undefined, plain, code)).toContain('[main.ts:3:3 submit] hello');
+    expect(f.warn.mock.calls.map(([text]) => text)).toEqual([
+      expect.stringMatching(/for src\/Example\.vue\./),
+      expect.stringMatching(/for another\/Example\.vue\./),
+    ]);
+    await invokeHook(f.plugin.buildStart, {}, []);
+    await f.run();
+    expect(f.warn).toHaveBeenCalledTimes(3);
+    expect(f.warn.mock.calls[2]).toEqual(f.warn.mock.calls[0]);
+  });
+
+  it('keeps only verified call and function positions when a file is partially mapped', async () => {
+    const f = await fixture();
+    const map = new SourceMapGenerator();
+    map.setSourceContent(f.id, source);
+    map.addMapping({ generated: { line: 3, column: 2 }, original: { line: 1, column: 8 }, source: f.id });
+    map.addMapping({ generated: { line: 7, column: 4 }, original: { line: 4, column: 0 }, source: f.id });
+    const output = await f.run(JSON.parse(map.toString()));
+    expect(output).toContain('[Example.vue:4:1] hello');
+    expect(output).toContain('[Example.vue] total');
+    expect(f.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not warn for erased calls or dynamic messages', async () => {
+    const f = await fixture();
+    await invokeHook(f.plugin.config, {}, [{ root: f.root }, { command: 'build', mode: 'production' }]);
+    const code = "import { DEBUG, LOG } from 'logline';\nDEBUG('drop', sideEffect());\nLOG(dynamic, count);";
+    const output = await f.run(undefined, f.id, code);
+    expect(output).not.toContain('sideEffect');
+    expect(output).toContain('LOG(dynamic, count)');
+    expect(f.warn).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('composes a Vite production transform ending at the SFC: %s', async (complete) => {
+    const f = await fixture();
+    const compile = vi.fn(() => ({
+      code: compiled,
+      map: JSON.stringify(complete ? makeMap(f.id, 4, 0, source) : makeMap(f.id + query, 7, 4, compiled)),
+    }));
+    const result = await viteBuild({
+      root: f.root,
+      configFile: false,
+      logLevel: 'silent',
+      plugins: [
+        { name: 'fixture-compiler', enforce: 'pre', transform: (_, id) => (id === f.id ? compile() : undefined) },
+        loglineVitePlugin(),
+      ],
+      build: {
+        write: false,
+        minify: false,
+        sourcemap: false,
+        lib: { entry: f.id, formats: ['es'] },
+        rollupOptions: { external: ['logline'] },
+      },
+    });
+    const output = (Array.isArray(result) ? result : [result]).flatMap((r) => ('output' in r ? r.output : []));
+    const chunk = output.find((item) => item.type === 'chunk');
+    expect(chunk?.code).toContain(complete ? '[Example.vue:4:1] hello' : '[Example.vue] hello');
+    expect(output.some((item) => item.fileName.endsWith('.map'))).toBe(false);
+    expect(compile).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('Vite 8 native dependency optimization', () => {
   it.each([
     ['a.js', "import { DEBUG } from 'logline';\nDEBUG('dependency log');\n"],
@@ -155,7 +319,7 @@ describe('Vite 8 native dependency optimization', () => {
   ])('preserves dependency attribution and base replacement for %s', async (filename, source) => {
     mockedVite.version = '8.0.0';
     const fixture = createFixture();
-    const id = join(dirname(fixture.packageAFile), filename);
+    const id = normalizePath(join(dirname(fixture.packageAFile), filename));
     const code = `${source}export const base = ${LOGLINE_VITE_BASE_MARKER};\n`;
     writeFileSync(id, code);
     const plugin = findPlugin(loglineVitePlugin({ level: 'WARN' }), 'logline-pure-strip');
@@ -320,7 +484,7 @@ describe('loglineVitePlugin npm attribution', () => {
     }
 
     expect(entryChunk.moduleIds).not.toContain('\0virtual:logline/auto-indexeddb');
-    expect(entryChunk.moduleIds).toContain(appFile);
+    expect(entryChunk.moduleIds).toContain(normalizePath(appFile));
     expect(entryChunk.moduleIds.some((id) => id.replace(/\\/g, '/').endsWith('/html-interop/html-interop.ts'))).toBe(
       false,
     );
@@ -419,7 +583,7 @@ describe('loglineVitePlugin npm attribution', () => {
     }
 
     expect(entryChunk.moduleIds).toContain('\0virtual:logline/auto-indexeddb');
-    expect(entryChunk.moduleIds).toContain(appFile);
+    expect(entryChunk.moduleIds).toContain(normalizePath(appFile));
     expect(entryChunk.code).toContain('vite-auto-test');
     const markerIndex = entryChunk.code.indexOf('LOGLINE_AUTO_INDEXEDDB_SOURCE_MARKER');
     expect(markerIndex).toBeGreaterThanOrEqual(0);
@@ -646,7 +810,7 @@ describe('loglineVitePlugin npm attribution', () => {
           enforce: 'pre',
           name: 'fixture-upstream-transform',
           transform(code, id) {
-            if (id !== fixture.packageAFile) return undefined;
+            if (id !== normalizePath(fixture.packageAFile)) return undefined;
             const magicString = new MagicString(code);
             magicString.prepend('// intermediate code inserted by an upstream plugin\n');
             return {
