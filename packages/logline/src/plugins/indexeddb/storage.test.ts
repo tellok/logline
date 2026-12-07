@@ -17,7 +17,7 @@ import {
   type IndexedDBLoggingPlugin,
 } from './storage';
 
-import { IDBKeyRange as FakeIDBKeyRange, indexedDB as fakeIndexedDB } from 'fake-indexeddb';
+import { IDBCursor as FakeIDBCursor, IDBKeyRange as FakeIDBKeyRange, indexedDB as fakeIndexedDB } from 'fake-indexeddb';
 
 const assignIndexedDB = (): void => {
   globalThis.indexedDB = fakeIndexedDB;
@@ -333,6 +333,32 @@ describe('createIndexedDBLoggingPlugin', () => {
     expect(sorted[1].message).toBe('second');
     expect(warnSpy).toHaveBeenCalled();
     warnSpy.mockRestore();
+  });
+
+  test('seeks sparse levels and stops at the requested number of matches', async () => {
+    const plugin = createIndexedDBLoggingPlugin({ databaseName: 'level-query-plan' });
+    await plugin.onLog?.(createRecord('TRACE', 'first', 10, 0));
+    await plugin.onLog?.(createRecord('TRACE', 'second', 10, 1));
+    for (let time = 11; time < 31; time++) await plugin.onLog?.(createRecord('LOG', 'noise', time));
+    await plugin.onLog?.(createRecord('TRACE', 'newer', 31));
+    const advance = vi.spyOn(FakeIDBCursor.prototype, 'continue');
+    try {
+      const latest = await plugin.getLogs(2, { level: 'TRACE' });
+      expect(latest.map((row) => row.message)).toEqual(['newer', 'second']);
+      expect(advance.mock.calls.length).toBeLessThanOrEqual(1);
+      advance.mockClear();
+      const bounded = await plugin.getLogs(3, { level: 'TRACE', from: 10, to: 10 });
+      expect(bounded.map((row) => [row.id, row.message])).toEqual([
+        [10, 'second'],
+        [10, 'first'],
+      ]);
+      expect(advance.mock.calls.length).toBeLessThanOrEqual(3);
+      expect(await plugin.getLogs(1, { level: 'TRACE', from: 11, to: 30 })).toEqual([]);
+      expect(await plugin.getLogs(0, { level: 'TRACE' })).toEqual([]);
+    } finally {
+      advance.mockRestore();
+      plugin.dispose();
+    }
   });
 
   test('getLogs decodes IDs to milliseconds while preserving result order', async () => {

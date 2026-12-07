@@ -215,6 +215,7 @@ const queryLogs = async (
   count: number,
   query?: IndexedDBQueryOptions,
 ): Promise<IndexedDBLogRecord[]> => {
+  if (!(count > 0)) return [];
   const tx = db.transaction(storeName, 'readonly');
   const store = tx.objectStore(storeName);
   const results: IndexedDBLogRecord[] = [];
@@ -237,27 +238,30 @@ const queryLogs = async (
   }
 
   return new Promise((resolve, reject) => {
-    // IndexedDB permits only one index per cursor.
-    // A level index cannot directly preserve reverse chronological order.
-    // Choose chronological scanning:
-    // 1. Without a level filter, use the time-ordered primary key and key range.
-    // 2. With a level filter, keep primary-key time ordering and filter levels in memory.
-    //    Return the most recent matching records rather than the earliest matches.
-    const request = store.openCursor(range, 'prev');
+    const level = query?.level && LOG_LEVEL_INDEX[query.level];
+    // Equal index keys are ordered by primary key, including sequence and collision suffixes.
+    const indexedLevel = store.indexNames.contains('level') ? level : undefined;
+    const request =
+      indexedLevel === undefined
+        ? store.openCursor(range, 'prev')
+        : store.index('level').openCursor(IDBKeyRange.only(indexedLevel), 'prev');
 
     request.onsuccess = () => {
       const cursor = request.result;
-      if (cursor && results.length < count) {
-        const record = cursor.value as IndexedDBLogRecord;
-        // Filter the level in memory.
-        const queryLevel = query?.level ? LOG_LEVEL_INDEX[query.level] : undefined;
-        if (queryLevel === undefined || record.level === queryLevel) {
-          results.push(record);
+      if (!cursor) return resolve(results);
+      if (indexedLevel !== undefined) {
+        const key = cursor.primaryKey as number;
+        if (fromKey !== undefined && key < fromKey) return resolve(results);
+        if (toKey !== undefined && key > toKey) {
+          if (typeof cursor.continuePrimaryKey === 'function') cursor.continuePrimaryKey(indexedLevel, toKey);
+          else cursor.continue();
+          return;
         }
-        cursor.continue();
-      } else {
-        resolve(results);
       }
+      const record = cursor.value as IndexedDBLogRecord;
+      if (level === undefined || record.level === level) results.push(record);
+      if (results.length >= count) return resolve(results);
+      cursor.continue();
     };
     request.onerror = () => reject(request.error ?? new Error('indexedDB query failed'));
   });
