@@ -1,13 +1,11 @@
-import { parse, type ParserPlugin } from '@babel/parser';
-import type { default as BabelTraverse, Binding, NodePath } from '@babel/traverse';
-import * as traverseModule from '@babel/traverse';
+import { parse } from '@babel/parser';
+import type { NodePath } from '@babel/traverse';
 import * as t from '@babel/types';
 import { build as esbuild, type Loader } from 'esbuild';
 import MagicString, { type SourceMap as MagicStringSourceMap } from 'magic-string';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SourceMapConsumer, type RawSourceMap } from 'source-map-js';
 import {
   defineConfig,
   loadEnv,
@@ -19,6 +17,27 @@ import {
 import { LOG_LEVELS, LOGLINE_MODULE_ID, LOGLINE_VITE_BASE_MARKER, type LogLevelName } from './core/constants';
 import { resolvePureCalls } from './core/logger';
 import { type IndexedDBLoggingOptions } from './plugins/indexeddb';
+import {
+  createApplicationSourceVerifier,
+  createUnverifiedWarningTracker,
+  formatSafeDisplayFilename,
+  isPathInsideRoot,
+  loadCombinedSourcemap,
+  normalizeFsPath,
+  normalizePath,
+  parseModuleIdentity,
+  safeRealpath,
+  type ParsedModuleIdentity,
+} from './vite-source-location';
+import {
+  escapeTemplateRawPrefix,
+  getFunctionName,
+  isValidLoggingImport,
+  resolveBabelTraverse,
+  resolveCallLevel,
+  resolveParserPluginsForId,
+  type LoggingCall,
+} from './vite-source-script';
 
 const { dirname, isAbsolute, relative, resolve } = path;
 const LOG_LEVEL_ENV_NAME = 'VITE_LOG_LEVEL';
@@ -220,45 +239,7 @@ const describeLogLevelSource = (source: LogLevelSource): string => {
   return 'default';
 };
 
-const parserPlugins: readonly ParserPlugin[] = [
-  'typescript',
-  'jsx',
-  'classProperties',
-  'classPrivateProperties',
-  'classPrivateMethods',
-  'decorators-legacy',
-  'dynamicImport',
-  'importMeta',
-  'topLevelAwait',
-];
-
-/** Check whether an external module value supports safe property access. */
-const isPropertyRecord = (value: unknown): value is Record<PropertyKey, unknown> => {
-  return typeof value === 'object' && value !== null;
-};
-
-/** Check whether an external export is the Babel traverse function. */
-const isBabelTraverse = (value: unknown): value is typeof BabelTraverse => typeof value === 'function';
-
-/**
- * Resolve Babel traverse across ESM, CommonJS, and nested default exports.
- * @returns Callable traverse function, or undefined when unavailable.
- */
-const resolveBabelTraverse = (): typeof BabelTraverse | undefined => {
-  const moduleValue: unknown = traverseModule;
-  if (isBabelTraverse(moduleValue)) return moduleValue;
-  if (!isPropertyRecord(moduleValue)) return undefined;
-
-  const defaultValue = moduleValue.default;
-  if (isBabelTraverse(defaultValue)) return defaultValue;
-  if (isPropertyRecord(defaultValue) && isBabelTraverse(defaultValue.default)) return defaultValue.default;
-
-  const namedValue = moduleValue.traverse;
-  return isBabelTraverse(namedValue) ? namedValue : undefined;
-};
-
-const CALL_MACRO_NAMES = new Set<string>(LOG_LEVELS);
-const SOURCE_FILE_PATTERN = /\.(?:[cm]?[jt]sx?|vue)(?:$|\?)/;
+const SOURCE_FILE_PATTERN = /\.(?:[cm]?[jt]sx?|vue)(?:$|[?#])/;
 const OPTIMIZE_DEPS_FILE_PATTERN = /\.(?:[cm]?[jt]sx?)$/;
 const GENERATED_NPM_PREFIX_PATTERN = /^\[npm:([^\s\]]+)\s+([^\]]+?:\d+(?::\d+)?(?:\s+[^\]]+)?)\]\s*/;
 
@@ -294,14 +275,20 @@ const readPackageName = (packageJsonPath: string): string | undefined => {
 const createModuleLocationResolver = (initialProjectRoot: string) => {
   const manifestCache = new Map<string, PackageManifestLocation | false>();
   const moduleCache = new Map<string, ModuleLocation>();
-  let projectRoot = resolve(initialProjectRoot);
+  let projectRootRaw = normalizeFsPath(resolve(initialProjectRoot));
+  let projectRootReal = safeRealpath(initialProjectRoot);
   let projectPackageRoot: string | undefined;
 
   const findNearestPackage = (fileOrDirectory: string): PackageManifestLocation | undefined => {
-    const absolutePath = resolve(fileOrDirectory);
-    const directory =
-      existsSync(absolutePath) && statSync(absolutePath).isDirectory() ? absolutePath : dirname(absolutePath);
-    let currentDirectory = directory;
+    const absolutePath = safeRealpath(fileOrDirectory);
+    let directory: string;
+    try {
+      directory =
+        existsSync(absolutePath) && statSync(absolutePath).isDirectory() ? absolutePath : dirname(absolutePath);
+    } catch {
+      directory = dirname(absolutePath);
+    }
+    let currentDirectory = normalizeFsPath(directory);
     const visited: string[] = [];
     while (true) {
       const cached = manifestCache.get(currentDirectory);
@@ -320,7 +307,7 @@ const createModuleLocationResolver = (initialProjectRoot: string) => {
           return result;
         }
       }
-      const parent = dirname(currentDirectory);
+      const parent = normalizeFsPath(dirname(currentDirectory));
       if (parent === currentDirectory) {
         for (const item of visited) manifestCache.set(item, false);
         return undefined;
@@ -330,292 +317,72 @@ const createModuleLocationResolver = (initialProjectRoot: string) => {
   };
 
   const refreshProjectPackageRoot = (): void => {
-    projectPackageRoot = findNearestPackage(projectRoot)?.root;
+    projectPackageRoot = findNearestPackage(projectRootReal)?.root;
     moduleCache.clear();
   };
 
   refreshProjectPackageRoot();
 
   return {
+    get projectRootRaw(): string {
+      return projectRootRaw;
+    },
+    get projectRootReal(): string {
+      return projectRootReal;
+    },
     /**
      * Update the project root from the resolved Vite configuration.
      * @param root Resolved project root.
      */
     setProjectRoot(root: string): void {
-      projectRoot = resolve(root);
+      projectRootRaw = normalizeFsPath(resolve(root));
+      projectRootReal = safeRealpath(root);
       refreshProjectPackageRoot();
     },
     /**
      * Resolve package ownership and the display path of a module.
-     * @param id Absolute Vite/esbuild module path.
+     * @param id Vite/esbuild module path or virtual ID.
      */
     resolve(id: string): ModuleLocation {
-      const cleanId = id.replace(/[?#].*$/, '');
-      const cached = moduleCache.get(cleanId);
+      const identity = parseModuleIdentity(id, projectRootRaw, projectRootReal);
+      const cached = moduleCache.get(identity.dedupKey);
       if (cached) return cached;
-      const packageLocation = cleanId.startsWith('\0') ? undefined : findNearestPackage(cleanId);
-      const isDependency = packageLocation && packageLocation.root !== projectPackageRoot;
-      const artifactPath = isDependency
-        ? normalizePath(relative(packageLocation.root, cleanId))
-        : resolveRelativePath(cleanId, projectRoot);
+      const packageLocation =
+        identity.kind === 'local' && identity.realPath ? findNearestPackage(identity.realPath) : undefined;
+      const isDependency = Boolean(packageLocation && packageLocation.root !== projectPackageRoot);
+      const artifactPath =
+        isDependency && packageLocation && identity.realPath
+          ? normalizePath(relative(packageLocation.root, identity.realPath))
+          : formatSafeDisplayFilename(identity, projectRootReal);
       const result: ModuleLocation = {
         artifactPath,
-        packageName: isDependency ? packageLocation.name : undefined,
+        packageName: isDependency && packageLocation ? packageLocation.name : undefined,
       };
-      moduleCache.set(cleanId, result);
+      moduleCache.set(identity.dedupKey, result);
       return result;
     },
   };
 };
-
-const normalizeCalleeName = (name: string): string => name.replace(/^_+/, '');
-
-const resolveCalleeName = (callee: t.CallExpression['callee']): string | undefined => {
-  if (t.isIdentifier(callee)) return callee.name;
-  if (t.isMemberExpression(callee) || t.isOptionalMemberExpression(callee)) {
-    const prop = callee.property;
-    if (!callee.computed && t.isIdentifier(prop)) return prop.name;
-    if (t.isStringLiteral(prop)) return prop.value;
-    return undefined;
-  }
-  if (t.isSequenceExpression(callee)) {
-    const last = callee.expressions.at(-1);
-    return last ? resolveCalleeName(last) : undefined;
-  }
-  return undefined;
-};
-
-type LoggingCall = t.CallExpression | t.OptionalCallExpression;
-
-/**
- * Resolve the actual callee, including SequenceExpression wrappers.
- * @param callee Original callee.
- */
-const resolveCallTarget = (callee: t.CallExpression['callee']): t.Expression | undefined => {
-  if (t.isSequenceExpression(callee)) {
-    const last = callee.expressions.at(-1);
-    if (t.isExpression(last)) return last;
-    return undefined;
-  }
-  if (t.isExpression(callee)) return callee;
-  return undefined;
-};
-
-/**
- * Recognize Logline module IDs, including Rollup CommonJS virtual external modules.
- * @param moduleId Module ID used by import or require.
- */
-const isLoglineModuleId = (moduleId: string): boolean => {
-  const normalized = moduleId.replace(/^\0/, '').replace(/\?.*$/, '');
-  return normalized === LOGLINE_MODULE_ID;
-};
-
-/**
- * Check whether an initializer comes from a Logline require or import helper.
- * @param node Variable initializer node.
- */
-const isRequireFromLogline = (node: t.Node | null | undefined): boolean => {
-  if (!node) return false;
-  if (!t.isCallExpression(node)) return false;
-  const callee = node.callee;
-  const [firstArg] = node.arguments;
-  if (t.isIdentifier(callee, { name: 'require' }) && t.isStringLiteral(firstArg)) {
-    return isLoglineModuleId(firstArg.value);
-  }
-  if (
-    t.isIdentifier(callee) &&
-    (callee.name === '__importStar' || callee.name === '__importDefault') &&
-    firstArg &&
-    t.isExpression(firstArg)
-  ) {
-    return isRequireFromLogline(firstArg);
-  }
-  return false;
-};
-
-/**
- * Check whether a binding resolves to a Logline import or require result.
- * @param binding Scope binding.
- * @param visited Previously visited bindings, preventing alias cycles.
- */
-const isLoglineBinding = (
-  binding: Binding | null | undefined,
-  visited: ReadonlySet<Binding> = new Set<Binding>(),
-): boolean => {
-  if (!binding || visited.has(binding)) return false;
-  const nextVisited = new Set(visited).add(binding);
-  if (binding.kind === 'module') {
-    const parent = binding.path.parent;
-    if (t.isImportDeclaration(parent)) {
-      return isLoglineModuleId(parent.source.value);
-    }
-  }
-  const declarator = binding.path.isVariableDeclarator()
-    ? binding.path
-    : binding.path.findParent((parent) => parent.isVariableDeclarator());
-  if (declarator?.isVariableDeclarator()) {
-    const initializer = declarator.node.init;
-    if (isRequireFromLogline(initializer ?? undefined)) return true;
-    if (t.isIdentifier(initializer)) {
-      return isLoglineBinding(declarator.scope.getBinding(initializer.name), nextVisited);
-    }
-    if (
-      (t.isMemberExpression(initializer) || t.isOptionalMemberExpression(initializer)) &&
-      t.isIdentifier(initializer.object)
-    ) {
-      return isLoglineBinding(declarator.scope.getBinding(initializer.object.name), nextVisited);
-    }
-  }
-  return false;
-};
-
-const normalizePath = (p: string): string => p.replace(/\\/g, '/');
 
 /**
  * Check whether a module file belongs to the specified directory.
  * @param id Module ID.
  * @param directory Absolute target directory.
  */
-const isModuleInDirectory = (id: string, directory: string): boolean => {
-  if (id.startsWith('\0')) return false;
-  const cleanId = id.replace(/[?#].*$/, '');
-  const relativePath = relative(directory, cleanId);
-  return relativePath === '' || (!relativePath.startsWith('..') && !isAbsolute(relativePath));
-};
-
-const resolveRelativePath = (id: string, root: string): string => {
-  const clean = id.replace(/[?#].*$/, '');
-  const rel = relative(root, clean);
-  const normalized = normalizePath(rel || clean);
-
-  const parts = normalized.split('/');
-  const filename = parts.at(-1) ?? normalized;
-
-  // Keep two path segments for index entry files.
-  if (/^index\.(ts|vue|js|tsx|jsx|mjs|cjs)$/.test(filename)) {
-    return parts.slice(-2).join('/');
-  }
-  // Otherwise keep only the file name.
-  return filename;
-};
-
-/**
- * Read a displayable function name from an object member or method key.
- * @param key Babel object member or method key.
- */
-const resolveFunctionKeyName = (key: t.Node): string | undefined => {
-  if (t.isIdentifier(key)) return key.name;
-  if (t.isStringLiteral(key) || t.isNumericLiteral(key)) return String(key.value);
-  if (t.isPrivateName(key)) return `#${key.id.name}`;
-  return undefined;
-};
-
-/**
- * Find the nearest function name around a log call in the current artifact.
- * @param path AST path of the log call.
- * @returns Undefined for top-level calls or unnamed functions.
- */
-const getFunctionName = (path: NodePath): string | undefined => {
-  const func = path.getFunctionParent();
-  if (!func) return undefined;
-  if (func.isFunctionDeclaration() && func.node.id) return func.node.id.name;
-  if (func.isFunctionExpression() && func.node.id) return func.node.id.name;
-  const parent = func.parentPath;
-  if ((func.isFunctionExpression() || func.isArrowFunctionExpression()) && parent) {
-    if (parent.isVariableDeclarator() && t.isIdentifier(parent.node.id)) return parent.node.id.name;
-    if (parent.isAssignmentExpression() && t.isIdentifier(parent.node.left)) return parent.node.left.name;
-    if (
-      parent.isAssignmentExpression() &&
-      (t.isMemberExpression(parent.node.left) || t.isOptionalMemberExpression(parent.node.left))
-    ) {
-      return resolveFunctionKeyName(parent.node.left.property);
-    }
-    if (parent.isObjectProperty() || parent.isObjectMethod()) {
-      return resolveFunctionKeyName(parent.node.key);
-    }
-    if (parent.isClassMethod() || parent.isClassPrivateMethod()) {
-      return resolveFunctionKeyName(parent.node.key);
-    }
-  }
-  if (func.isObjectMethod() || func.isClassMethod() || func.isClassPrivateMethod()) {
-    return resolveFunctionKeyName(func.node.key);
-  }
-  return undefined;
+const isModuleInDirectory = (
+  id: string,
+  directory: string,
+  projectRootRaw: string,
+  projectRootReal: string,
+): boolean => {
+  const identity = parseModuleIdentity(id, projectRootRaw, projectRootReal);
+  if (identity.kind !== 'local' || !identity.realPath) return false;
+  return isPathInsideRoot(identity.realPath, safeRealpath(directory));
 };
 
 const shouldTransformMacro = (id: string): boolean => {
   // Handle .vue modules after the Vue plugin has compiled them to JavaScript.
   return SOURCE_FILE_PATTERN.test(id);
-};
-
-/**
- * Check whether a log call belongs to Logline.
- * @param path Log call path.
- * @param allowUnbound Whether unbound auto-import calls are allowed in application code.
- */
-const isValidLoggingImport = (path: NodePath<LoggingCall>, allowUnbound: boolean): boolean => {
-  const targetCallee = resolveCallTarget(path.node.callee);
-  if (!targetCallee) return false;
-
-  if (t.isIdentifier(targetCallee)) {
-    const binding = path.scope.getBinding(targetCallee.name);
-    // Allow unbound auto-imports only in application code; dependencies require an explicit Logline binding.
-    if (!binding) return allowUnbound;
-    return isLoglineBinding(binding);
-  }
-
-  if (t.isMemberExpression(targetCallee) || t.isOptionalMemberExpression(targetCallee)) {
-    const obj = targetCallee.object;
-    if (t.isIdentifier(obj)) {
-      return isLoglineBinding(path.scope.getBinding(obj.name));
-    }
-  }
-
-  return false;
-};
-
-/** Resolve a static Logline call's level, including aliased named imports. */
-const resolveCallLevel = (path: NodePath<LoggingCall>): LogLevelName | undefined => {
-  const callee = path.node.callee;
-  const target = resolveCallTarget(callee);
-  if (t.isIdentifier(target)) {
-    const binding = path.scope.getBinding(target.name);
-    if (binding?.path.isImportSpecifier()) {
-      const { imported } = binding.path.node;
-      const name = t.isIdentifier(imported) ? imported.name : imported.value;
-      return LOG_LEVELS.find((level) => level === name);
-    }
-  }
-  const name = resolveCalleeName(callee);
-  return name ? LOG_LEVELS.find((level) => level === normalizeCalleeName(name)) : undefined;
-};
-
-type PossibleSourceMap = {
-  readonly mappings: string;
-  readonly names: readonly string[];
-  readonly sources: readonly string[];
-  readonly version: number | string;
-  readonly sourcesContent?: readonly unknown[];
-  readonly file?: string;
-  readonly sourceRoot?: string;
-};
-
-/**
- * Normalize external sourcemaps for SourceMapConsumer.
- * @param map Combined sourcemap.
- */
-const normalizeToRawSourceMap = (map: PossibleSourceMap | null | undefined): RawSourceMap | undefined => {
-  if (!map) return undefined;
-  return {
-    file: map.file,
-    mappings: map.mappings,
-    names: [...map.names],
-    sourceRoot: map.sourceRoot,
-    sources: [...map.sources],
-    // Normalize missing external source content to empty strings for consumer type compatibility.
-    sourcesContent: map.sourcesContent?.map((content) => (typeof content === 'string' ? content : '')),
-    version: typeof map.version === 'string' ? map.version : String(map.version),
-  };
 };
 
 interface GeneratedNpmPrefix {
@@ -667,6 +434,42 @@ const isSameArtifactSource = (source: string | null, artifactPath: string): bool
   return normalizedSource === artifactPath || normalizedSource.endsWith(`/${artifactPath}`);
 };
 
+interface PendingMacroCall {
+  readonly level: LogLevelName;
+  readonly generatedLine?: number;
+  readonly generatedColumn?: number;
+  readonly compiledFunctionName?: string;
+  readonly arg:
+    | { readonly kind: 'string'; readonly start: number; readonly end: number; readonly value: string }
+    | { readonly kind: 'template'; readonly start: number; readonly end: number; readonly raw: string };
+}
+
+const injectCallPrefix = (
+  ms: MagicString,
+  call: PendingMacroCall,
+  prefix: string,
+  packageName: string | undefined,
+): void => {
+  if (call.arg.kind === 'string') {
+    const message = packageName ? applyNpmPrefix(call.arg.value, prefix, packageName) : prefix + call.arg.value;
+    ms.overwrite(call.arg.start, call.arg.end, JSON.stringify(message));
+    return;
+  }
+
+  const escapedPrefix = escapeTemplateRawPrefix(prefix);
+  if (packageName) {
+    const next = applyNpmPrefix(call.arg.raw, escapedPrefix, packageName);
+    if (call.arg.start === call.arg.end) {
+      ms.appendLeft(call.arg.start, next);
+    } else {
+      ms.overwrite(call.arg.start, call.arg.end, next);
+    }
+    return;
+  }
+
+  ms.appendLeft(call.arg.start, escapedPrefix);
+};
+
 const transformLoggingCode = (
   code: string,
   id: string,
@@ -677,8 +480,11 @@ const transformLoggingCode = (
     readonly sourcemapRetrack: boolean;
     readonly namespace?: string;
     readonly dropLevelSet: ReadonlySet<LogLevelName>;
+    readonly projectRootRaw: string;
+    readonly projectRootReal: string;
+    readonly onUnverified?: (identity: ParsedModuleIdentity) => void;
   },
-  combinedMap?: RawSourceMap,
+  getRawSourcemap?: () => unknown,
 ): { code: string; map: MagicStringSourceMap } | undefined => {
   const needMacro = options.macroEnabled;
   const needStrip = options.dropLevelSet.size > 0;
@@ -686,7 +492,7 @@ const transformLoggingCode = (
   let ast: t.File;
   try {
     ast = parse(code, {
-      plugins: [...parserPlugins],
+      plugins: [...resolveParserPluginsForId(id)],
       sourceFilename: id,
       sourceType: 'module',
     });
@@ -699,103 +505,165 @@ const transformLoggingCode = (
   const isNpmDependency = Boolean(location.packageName);
   let macroMutated = false;
   let stripMutated = false;
-  const isVueScript = id.includes('.vue');
   const traverseFn = resolveBabelTraverse();
   if (!traverseFn) return undefined;
 
-  let consumer: SourceMapConsumer | undefined;
-  if (needMacro && options.sourcemapRetrack && combinedMap) {
-    try {
-      consumer = new SourceMapConsumer(combinedMap);
-    } catch {
-      // ignore
-    }
-  }
+  const pendingCalls: PendingMacroCall[] = [];
 
-  const transformCall = (path: NodePath<LoggingCall>): void => {
-    const level = resolveCallLevel(path);
+  const collectCall = (callPath: NodePath<LoggingCall>): void => {
+    const level = resolveCallLevel(callPath);
     if (!level) return;
-    if (!isValidLoggingImport(path, !isNpmDependency)) return;
+    if (!isValidLoggingImport(callPath, !isNpmDependency)) return;
 
     if (needStrip && options.dropLevelSet.has(level)) {
-      const start = path.node.start;
-      const end = path.node.end;
+      const start = callPath.node.start;
+      const end = callPath.node.end;
       if (typeof start === 'number' && typeof end === 'number') {
         ms.overwrite(start, end, '(void 0)');
-        path.skip();
+        callPath.skip();
         stripMutated = true;
       }
       return;
     }
 
     if (!needMacro) return;
-    const [firstArg] = path.node.arguments;
+    const [firstArg] = callPath.node.arguments;
     if (!firstArg) return;
 
-    // Read dependency function names from the published AST instead of tracing back to author source.
-    const fnName = options.includeFunctionName ? getFunctionName(path) : undefined;
-    let line = path.node.loc?.start.line;
-    let column = path.node.loc ? path.node.loc.start.column + 1 : undefined;
-
-    if (consumer && line && path.node.loc?.start.column !== undefined) {
-      const original = consumer.originalPositionFor({
-        column: path.node.loc.start.column,
-        line,
-      });
-      const canUseOriginal = !isNpmDependency || isSameArtifactSource(original.source, relPath);
-      if (canUseOriginal && typeof original.line === 'number') {
-        line = original.line;
-      }
-      if (canUseOriginal && typeof original.column === 'number') {
-        column = original.column + 1;
-      }
-    }
-    const lineSuffix = line ? `:${line}` : '';
-    const columnSuffix = line && column ? `:${column}` : '';
-    const namespace = location.packageName ? `npm:${location.packageName}` : options.namespace;
-    const tagPrefix = namespace ? `${namespace} ` : '';
-    const prefix = `[${tagPrefix}${relPath}${lineSuffix}${columnSuffix}${fnName ? ` ${fnName}` : ''}] `;
+    const compiledFunctionName = options.includeFunctionName ? getFunctionName(callPath) : undefined;
+    const generatedLine = callPath.node.loc?.start.line;
+    const generatedColumn = callPath.node.loc?.start.column;
 
     if (t.isStringLiteral(firstArg)) {
-      const message = location.packageName
-        ? applyNpmPrefix(firstArg.value, prefix, location.packageName)
-        : prefix + firstArg.value;
-      const next = JSON.stringify(message);
-      const start = firstArg.start;
-      const end = firstArg.end;
-      if (typeof start !== 'number' || typeof end !== 'number') return;
-      ms.overwrite(start, end, next);
-      macroMutated = true;
+      if (typeof firstArg.start !== 'number' || typeof firstArg.end !== 'number') return;
+      pendingCalls.push({
+        arg: { end: firstArg.end, kind: 'string', start: firstArg.start, value: firstArg.value },
+        compiledFunctionName,
+        generatedColumn,
+        generatedLine,
+        level,
+      });
     } else if (t.isTemplateLiteral(firstArg)) {
       const firstQuasi = firstArg.quasis[0];
-      if (firstQuasi && typeof firstQuasi.start === 'number' && typeof firstQuasi.end === 'number') {
-        const raw = firstQuasi.value.raw;
-        const next = location.packageName ? applyNpmPrefix(raw, prefix, location.packageName) : prefix + raw;
-        ms.overwrite(firstQuasi.start, firstQuasi.end, next);
-        macroMutated = true;
-      }
+      if (!firstQuasi || typeof firstQuasi.start !== 'number' || typeof firstQuasi.end !== 'number') return;
+      pendingCalls.push({
+        arg: { end: firstQuasi.end, kind: 'template', raw: firstQuasi.value.raw, start: firstQuasi.start },
+        compiledFunctionName,
+        generatedColumn,
+        generatedLine,
+        level,
+      });
     }
   };
+
   traverseFn(ast, {
-    CallExpression: transformCall,
-    OptionalCallExpression: transformCall,
+    CallExpression: collectCall,
+    OptionalCallExpression: collectCall,
   });
 
-  if (needMacro && !macroMutated && !stripMutated && isVueScript) {
-    const pattern = new RegExp(`\\b(${[...CALL_MACRO_NAMES].join('|')})\\s*\\(\\s*(['"\`])(.*?)\\2`, 'g');
-    let fallbackMutated = false;
-    ms.replace(pattern, (_match, level: string, quote: string, msg: string) => {
-      const namespace = location.packageName ? `npm:${location.packageName}` : options.namespace;
-      const tagPrefix = namespace ? `${namespace} ` : '';
-      const prefix = `[${tagPrefix}${relPath}] `;
-      fallbackMutated = true;
-      const next = `${level}(${quote}${prefix}${msg}${quote}`;
-      return next;
-    });
-    if (fallbackMutated) {
-      macroMutated = true;
+  if (pendingCalls.length > 0) {
+    if (isNpmDependency) {
+      const loadedMap =
+        options.sourcemapRetrack && getRawSourcemap ? loadCombinedSourcemap(getRawSourcemap) : undefined;
+      const consumer = loadedMap?.status === 'valid' ? loadedMap.consumer : undefined;
+      const tagPrefix = `npm:${location.packageName} `;
+
+      for (const call of pendingCalls) {
+        let line = call.generatedLine;
+        let column = typeof call.generatedColumn === 'number' ? call.generatedColumn + 1 : undefined;
+
+        if (consumer && typeof line === 'number' && typeof call.generatedColumn === 'number') {
+          try {
+            const original = consumer.originalPositionFor({
+              column: call.generatedColumn,
+              line,
+            });
+            const canUseOriginal = isSameArtifactSource(original.source, relPath);
+            if (
+              canUseOriginal &&
+              typeof original.line === 'number' &&
+              original.line >= 1 &&
+              typeof original.column === 'number' &&
+              original.column >= 0
+            ) {
+              line = original.line;
+              column = original.column + 1;
+            }
+          } catch {
+            // Fall back to published artifact AST position when dependency sourcemaps fail lazily.
+          }
+        }
+
+        const lineSuffix = line ? `:${line}` : '';
+        const columnSuffix = line && column ? `:${column}` : '';
+        const fnSuffix = call.compiledFunctionName ? ` ${call.compiledFunctionName}` : '';
+        const prefix = `[${tagPrefix}${relPath}${lineSuffix}${columnSuffix}${fnSuffix}] `;
+        injectCallPrefix(ms, call, prefix, location.packageName);
+        macroMutated = true;
+      }
+    } else if (!options.sourcemapRetrack) {
+      const tagPrefix = options.namespace ? `${options.namespace} ` : '';
+      for (const call of pendingCalls) {
+        const line = call.generatedLine;
+        const column = typeof call.generatedColumn === 'number' ? call.generatedColumn + 1 : undefined;
+        const lineSuffix = line ? `:${line}` : '';
+        const columnSuffix = line && column ? `:${column}` : '';
+        const fnSuffix = call.compiledFunctionName ? ` ${call.compiledFunctionName}` : '';
+        const prefix = `[${tagPrefix}${relPath}${lineSuffix}${columnSuffix}${fnSuffix}] `;
+        injectCallPrefix(ms, call, prefix, undefined);
+        macroMutated = true;
+      }
+    } else {
+      const targetGeneratedLines = new Set<number>();
+      for (const call of pendingCalls) {
+        if (typeof call.generatedLine === 'number') targetGeneratedLines.add(call.generatedLine);
+      }
+
+      const verifier = createApplicationSourceVerifier({
+        code,
+        getRawSourcemap: getRawSourcemap ?? (() => undefined),
+        id,
+        includeFunctionName: options.includeFunctionName,
+        projectRootRaw: options.projectRootRaw,
+        projectRootReal: options.projectRootReal,
+        targetGeneratedLines,
+      });
+
+      const tagPrefix = options.namespace ? `${options.namespace} ` : '';
+      let hasUnverified = false;
+
+      for (const call of pendingCalls) {
+        const verified =
+          typeof call.generatedLine === 'number' && typeof call.generatedColumn === 'number'
+            ? verifier.verifyCall({
+                compiledFunctionName: call.compiledFunctionName,
+                generatedColumn: call.generatedColumn,
+                generatedLine: call.generatedLine,
+                level: call.level,
+              })
+            : { displayPath: relPath, kind: 'unverified' as const };
+
+        const prefix =
+          verified.kind === 'verified'
+            ? `[${tagPrefix}${verified.displayPath}:${verified.line}:${verified.column + 1}${
+                verified.functionName ? ` ${verified.functionName}` : ''
+              }] `
+            : `[${tagPrefix}${verified.displayPath}] `;
+
+        if (verified.kind === 'unverified') {
+          hasUnverified = true;
+        }
+
+        injectCallPrefix(ms, call, prefix, undefined);
+        macroMutated = true;
+      }
+
+      if (hasUnverified && macroMutated) {
+        options.onUnverified?.(verifier.identity);
+      }
     }
   }
+
   if (!macroMutated && !stripMutated) return undefined;
   return {
     code: ms.toString(),
@@ -820,7 +688,7 @@ const transformViteBaseMarker = (
   let ast: t.File;
   try {
     ast = parse(code, {
-      plugins: [...parserPlugins],
+      plugins: [...resolveParserPluginsForId(id)],
       sourceFilename: id,
       sourceType: 'module',
     });
@@ -894,6 +762,8 @@ const createOptimizeDepsLoggingPlugin = (
           dropLevelSet: new Set<LogLevelName>(),
           includeFunctionName,
           macroEnabled: true,
+          projectRootRaw: locationResolver.projectRootRaw,
+          projectRootReal: locationResolver.projectRootReal,
           sourcemapRetrack: false,
         },
         undefined,
@@ -934,6 +804,8 @@ const createRolldownOptimizeDepsPlugins = (
           dropLevelSet: new Set<LogLevelName>(),
           includeFunctionName,
           macroEnabled: true,
+          projectRootRaw: locationResolver.projectRootRaw,
+          projectRootReal: locationResolver.projectRootReal,
           sourcemapRetrack: false,
         });
       },
@@ -1116,16 +988,21 @@ export const loglineVitePlugin = (options: LoglineVitePluginOptions = {}): Plugi
   let resolvedViteBase = '/';
   const htmlModuleEntries = new Set<string>();
   const moduleLocationResolver = createModuleLocationResolver(projectRoot);
+  const warningTracker = createUnverifiedWarningTracker(projectRoot);
   const optimizeDepsLoggingPlugin = createOptimizeDepsLoggingPlugin(
     moduleLocationResolver,
     macroIncludeFunctionName,
     () => resolvedViteBase,
   );
   const macroPlugin: OrderablePlugin = {
+    buildStart: () => {
+      warningTracker.reset();
+    },
     config: (existingConfig, env) => {
       isBuildCommand = env.command === 'build';
       projectRoot = resolveRoot(existingConfig.root);
       moduleLocationResolver.setProjectRoot(projectRoot);
+      warningTracker.setProjectRoot(projectRoot);
       const envDir = resolveEnvDir(existingConfig.envDir, projectRoot);
       const projectEnv = loadProjectEnv(env.mode, envDir);
       const enable =
@@ -1184,10 +1061,11 @@ export const loglineVitePlugin = (options: LoglineVitePluginOptions = {}): Plugi
       viteCacheDir = resolved.cacheDir || resolve(projectRoot, 'node_modules/.vite');
       resolvedViteBase = resolved.base || '/';
       moduleLocationResolver.setProjectRoot(projectRoot);
+      warningTracker.configure(projectRoot, resolved.logger);
       if (isBuildCommand && stripLogs) {
-        resolved.logger.info('[logline] Build log stripping enabled: all Logline levels');
+        resolved.logger?.info?.('[logline] Build log stripping enabled: all Logline levels');
       } else if (isBuildCommand) {
-        resolved.logger.info(
+        resolved.logger?.info?.(
           `[logline] Build log level: ${logLevelResolution.level}, source: ${describeLogLevelSource(
             logLevelResolution.source,
           )} (raw value: ${logLevelResolution.rawValue})`,
@@ -1207,11 +1085,26 @@ export const loglineVitePlugin = (options: LoglineVitePluginOptions = {}): Plugi
       if (!shouldHandleMacro && !shouldHandleStrip) return undefined;
 
       // Skip prebundled dependency caches, whose prefixes were already injected.
-      if (isModuleInDirectory(id, viteCacheDir)) return undefined;
+      if (
+        isModuleInDirectory(
+          id,
+          viteCacheDir,
+          moduleLocationResolver.projectRootRaw,
+          moduleLocationResolver.projectRootReal,
+        )
+      ) {
+        return undefined;
+      }
 
       const activeDropLevelSet: ReadonlySet<LogLevelName> = shouldHandleStrip ? dropLevelSet : new Set<LogLevelName>();
-      const map =
-        shouldHandleMacro && macroSourcemapRetrack ? normalizeToRawSourceMap(this.getCombinedSourcemap()) : undefined;
+      const getRawSourcemap =
+        shouldHandleMacro && macroSourcemapRetrack
+          ? () => {
+              const context = this as { getCombinedSourcemap?: () => unknown } | undefined;
+              const getter = context?.getCombinedSourcemap;
+              return typeof getter === 'function' ? getter.call(context) : undefined;
+            }
+          : undefined;
       const location = moduleLocationResolver.resolve(id);
       const result = transformLoggingCode(
         code,
@@ -1222,9 +1115,12 @@ export const loglineVitePlugin = (options: LoglineVitePluginOptions = {}): Plugi
           includeFunctionName: macroIncludeFunctionName,
           macroEnabled: shouldHandleMacro,
           namespace: macroNamespace,
+          onUnverified: (identity) => warningTracker.warnOnce(identity),
+          projectRootRaw: moduleLocationResolver.projectRootRaw,
+          projectRootReal: moduleLocationResolver.projectRootReal,
           sourcemapRetrack: macroSourcemapRetrack,
         },
-        map,
+        getRawSourcemap,
       );
       return result;
     },
