@@ -128,6 +128,12 @@ export default defineConfig({
 
 The minimum build level is resolved from the explicit `level`, process `VITE_LOG_LEVEL`, Vite `.env*` files, then `LOG`. Prefixes are injected for string literals and template literals. npm dependencies receive their installed package name and published artifact location; application namespaces do not override dependency attribution.
 
+With source retracking enabled, a verified location appears as `[Example.vue:4:1]`, with the original function name when available. If it cannot be verified, the prefix shows only a safe filename such as `[Example.vue]` and retains any configured namespace. Generated coordinates and function names are omitted. A warning shows a safe project-relative path at most once per affected file per build. A watch rebuild can warn again when the file is transformed. In development, the warning appears at most once per file per session.
+
+Verification considers module identity, mapping endpoint and compilation context. Missing `sourcesContent` can be supplemented by a matching local source. For external or virtual modules and preprocessed code, coordinates and function names are shown only when their origin can be verified. Source comparisons account for line endings and BOM differences. The check is conservative and cannot prove every mapping segment. Independently verified unchanged local JS/TS uses its current AST location. Setting `sourcemapRetrack: false` also uses the current AST. npm attribution remains based on the published artifact.
+
+In normal builds with retracking enabled and `build.sourcemap` unset, the plugin sets it to `hidden`. Vite emits separate map files without references in the output. Explicit `false`, `true`, `'hidden'` and `'inline'` settings are respected. Set `build.sourcemap: false` to disable map output. This does not start an additional build.
+
 The Vite peer range is `^5.2.8 || ^6.2.1 || ^7.0.0 || ^8.0.0`. Higher Vite versions also require a compatible Node.js version. Development dependency attribution uses native Rolldown transforms on Vite 8 and esbuild hooks on Vite 5/6/7; no optimizer configuration is required. CI tests packed-package consumers against the latest release of each supported Vite major (5–8).
 
 ### Keep logs locally and strip them in CI
