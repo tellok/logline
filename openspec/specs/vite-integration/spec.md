@@ -25,6 +25,13 @@ The prefix macro SHALL add source hints to supported string and template-literal
 - **WHEN** Vite optimizes dependencies in development
 - **THEN** the plugin applies dependency attribution through esbuild on Vite 5–7 and Rolldown on Vite 8.
 
+#### Scenario: A transform loses the original application location
+
+- **WHEN** sourcemap retracking is enabled and a transform only identifies an intermediate script
+- **THEN** the affected log prefix contains the filename and omits unverified coordinates and function names.
+- **AND** the plugin warns once per affected source file in each build, including watch rebuilds.
+- **AND** calls with a verified source position retain their original coordinates.
+
 ### Requirement: Opt in to application integrations
 
 The Vite plugin SHALL support injecting automatic IndexedDB initialization through a bundled import and separately enabling HTML startup capture. Both SHALL be disabled by default. Logline SHALL export optional auto-import integration for the five logger names.
