@@ -19,7 +19,7 @@ import {
 import { LOG_LEVELS, LOGLINE_MODULE_ID, LOGLINE_VITE_BASE_MARKER, type LogLevelName } from './core/constants';
 import { resolvePureCalls } from './core/logger';
 import { type IndexedDBLoggingOptions } from './plugins/indexeddb';
-import { applicationPositions, mappedPosition } from './vite-source-position';
+import { applicationPositions, mappedPosition, type SourceCall } from './vite-source-position';
 
 const { dirname, isAbsolute, relative, resolve } = path;
 const LOG_LEVEL_ENV_NAME = 'VITE_LOG_LEVEL';
@@ -516,29 +516,29 @@ const resolveFunctionKeyName = (key: t.Node): string | undefined => {
  * @param path AST path of the log call.
  * @returns Undefined for top-level calls or unnamed functions.
  */
-const getFunctionKey = (path: NodePath): t.Node | undefined => {
+const getFunctionName = (path: NodePath): string | undefined => {
   const func = path.getFunctionParent();
   if (!func) return undefined;
-  if ((func.isFunctionDeclaration() || func.isFunctionExpression()) && func.node.id) return func.node.id;
+  if ((func.isFunctionDeclaration() || func.isFunctionExpression()) && func.node.id) return func.node.id.name;
   const parent = func.parentPath;
   if ((func.isFunctionExpression() || func.isArrowFunctionExpression()) && parent) {
-    if (parent.isVariableDeclarator() && t.isIdentifier(parent.node.id)) return parent.node.id;
-    if (parent.isAssignmentExpression() && t.isIdentifier(parent.node.left)) return parent.node.left;
+    if (parent.isVariableDeclarator() && t.isIdentifier(parent.node.id)) return parent.node.id.name;
+    if (parent.isAssignmentExpression() && t.isIdentifier(parent.node.left)) return parent.node.left.name;
     if (
       parent.isAssignmentExpression() &&
       (t.isMemberExpression(parent.node.left) || t.isOptionalMemberExpression(parent.node.left))
     ) {
-      return parent.node.left.property;
+      return resolveFunctionKeyName(parent.node.left.property);
     }
     if (parent.isObjectProperty() || parent.isObjectMethod()) {
-      return parent.node.key;
+      return resolveFunctionKeyName(parent.node.key);
     }
     if (parent.isClassMethod() || parent.isClassPrivateMethod()) {
-      return parent.node.key;
+      return resolveFunctionKeyName(parent.node.key);
     }
   }
   if (func.isObjectMethod() || func.isClassMethod() || func.isClassPrivateMethod()) {
-    return func.node.key;
+    return resolveFunctionKeyName(func.node.key);
   }
   return undefined;
 };
@@ -589,6 +589,41 @@ const resolveCallLevel = (path: NodePath<LoggingCall>): LogLevelName | undefined
   const name = resolveCalleeName(callee);
   return name ? LOG_LEVELS.find((level) => level === normalizeCalleeName(name)) : undefined;
 };
+
+function parseLoggingModule(code: string, id: string) {
+  try {
+    return parse(code, { plugins: [...parserPlugins], sourceFilename: id, sourceType: 'module' });
+  } catch {
+    return undefined;
+  }
+}
+
+/** Compare static message content across quote, whitespace and TypeScript transformations. */
+function messageParts(argument: t.StringLiteral | t.TemplateLiteral) {
+  return t.isStringLiteral(argument)
+    ? [argument.value]
+    : argument.quasis.map((part) => part.value.cooked ?? part.value.raw);
+}
+
+function collectSourceCalls(code: string, file: string) {
+  const calls = new Map<number, SourceCall>();
+  const ast = parseLoggingModule(code, file);
+  const traverse = resolveBabelTraverse();
+  if (!ast || !traverse) return calls;
+  const collect = (path: NodePath<LoggingCall>) => {
+    const {
+      start,
+      arguments: [message],
+    } = path.node;
+    if (typeof start !== 'number' || (!t.isStringLiteral(message) && !t.isTemplateLiteral(message))) return;
+    const level = resolveCallLevel(path);
+    if (level && isValidLoggingImport(path, true)) {
+      calls.set(start, { level, message: messageParts(message), functionName: getFunctionName(path) });
+    }
+  };
+  traverse(ast, { CallExpression: collect, OptionalCallExpression: collect });
+  return calls;
+}
 
 type PossibleSourceMap = {
   readonly mappings: string;
@@ -685,16 +720,8 @@ const transformLoggingCode = (
   const needMacro = options.macroEnabled;
   const needStrip = options.dropLevelSet.size > 0;
   if (!needMacro && !needStrip) return undefined;
-  let ast: t.File;
-  try {
-    ast = parse(code, {
-      plugins: [...parserPlugins],
-      sourceFilename: id,
-      sourceType: 'module',
-    });
-  } catch {
-    return undefined;
-  }
+  const ast = parseLoggingModule(code, id);
+  if (!ast) return undefined;
 
   const ms = new MagicString(code);
   const relPath = location.artifactPath;
@@ -737,35 +764,27 @@ const transformLoggingCode = (
 
     let point: Position | undefined = path.node.loc?.start;
     let displayPath = relPath;
-    let functionKey = options.includeFunctionName ? getFunctionKey(path) : undefined;
+    let functionName = options.includeFunctionName ? getFunctionName(path) : undefined;
     if (point && options.sourcemapRetrack) {
       if (isNpmDependency) {
         const original = mappedPosition(consumer, point);
         if (original && isSameArtifactSource(original.source, relPath)) point = original;
       } else if (options.projectRoot) {
-        locateApplication ??= applicationPositions(id, code, options.projectRoot, consumer);
-        const original = locateApplication(point, code.slice(path.node.start ?? 0, path.node.end ?? 0));
+        locateApplication ??= applicationPositions(id, code, options.projectRoot, consumer, collectSourceCalls);
+        const original = locateApplication(point, { level, message: messageParts(firstArg), functionName });
         point = original;
+        functionName = options.includeFunctionName ? original?.functionName : undefined;
         if (original) {
           displayPath = resolveRelativePath(original.file, options.projectRoot);
-          // The compiler may have introduced an enclosing function such as Vue's setup().
-          if (
-            functionKey &&
-            (!functionKey.loc ||
-              locateApplication(functionKey.loc.start, code.slice(functionKey.start ?? 0, functionKey.end ?? 0), true)
-                ?.file !== original.file)
-          )
-            functionKey = undefined;
         } else {
           options.warnUnverified?.();
         }
       }
     }
     const coordinates = point ? `:${point.line}:${point.column + 1}` : '';
-    const fnName = point && functionKey ? resolveFunctionKeyName(functionKey) : undefined;
     const namespace = location.packageName ? `npm:${location.packageName}` : options.namespace;
     const tagPrefix = namespace ? `${namespace} ` : '';
-    const prefix = `[${tagPrefix}${displayPath}${coordinates}${fnName ? ` ${fnName}` : ''}] `;
+    const prefix = `[${tagPrefix}${displayPath}${coordinates}${functionName ? ` ${functionName}` : ''}] `;
 
     if (t.isStringLiteral(firstArg)) {
       const message = location.packageName

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SourceMapConsumer, SourceMapGenerator, type RawSourceMap } from 'source-map-js';
-import { build as viteBuild, normalizePath, type Plugin } from 'vite';
+import { build as viteBuild, createLogger, normalizePath, type Plugin } from 'vite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HTML_INTEROP_DETACH_KEY } from './html-interop/html-interop-shared';
 import { LOGLINE_VITE_BASE_MARKER } from './core/constants';
@@ -232,6 +232,9 @@ describe('application source positions', () => {
     const external = join(dirname(f.id), 'business.ts');
     writeFileSync(external, [message, template].join('\n'));
     expect(await f.run(makeMap('./business.ts', 1, 0))).toContain('[business.ts:1:1] hello');
+    const generated = join(dirname(f.id), 'generated.js');
+    writeFileSync(generated, compiled);
+    expect(await f.run(makeMap('./business.ts', 1, 0), generated)).toContain('[business.ts:1:1] hello');
     expect(f.warn).not.toHaveBeenCalled();
     writeFileSync(external, "LOG('other', count);");
     expect(await f.run(makeMap('./business.ts', 1, 0))).toContain('[Example.vue] hello');
@@ -271,6 +274,69 @@ describe('application source positions', () => {
     expect(f.warn).toHaveBeenCalledTimes(1);
   });
 
+  it('does not treat a setup attribute on a separate line as a function name', async () => {
+    const f = await fixture();
+    const document = source.replace('<script setup', '<script\n  setup');
+    writeFileSync(f.id, document);
+    const map = new SourceMapGenerator();
+    map.setSourceContent(f.id, document);
+    map.addMapping({ generated: { line: 3, column: 2 }, original: { line: 2, column: 2 }, source: f.id });
+    for (let i = 0; i < 2; i++) {
+      map.addMapping({ generated: { line: 7 + i, column: 4 }, original: { line: 5 + i, column: 0 }, source: f.id });
+    }
+    const output = await f.run(JSON.parse(map.toString()));
+    expect(output).toContain('[Example.vue:5:1] hello');
+    expect(output).toContain('[Example.vue:6:1] total');
+    expect(f.warn).not.toHaveBeenCalled();
+  });
+
+  it('rejects in-bounds positions on other calls and on text that looks like a call', async () => {
+    const f = await fixture();
+    const document = [
+      '<script setup lang="ts">',
+      "import { LOG, WARN } from 'logline';",
+      "LOG('other', count);",
+      'WARN(`total ${count}`, count);',
+      '/* ' + message,
+      '   ' + template + ' */',
+      '</script>',
+      '<template>',
+      message,
+      template,
+      '</template>',
+    ].join('\n');
+    writeFileSync(f.id, document);
+    for (const [line, column] of [
+      [3, 0],
+      [5, 3],
+      [9, 0],
+    ]) {
+      const output = await f.run(makeMap(f.id, line, column, document));
+      expect(output).toContain('[Example.vue] hello');
+      expect(output).toContain('[Example.vue] total');
+    }
+    expect(f.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['submit', 'setup'])('takes the enclosing %s function from the original script', async (name) => {
+    const f = await fixture();
+    const document = [
+      '<template><p>Example</p></template>',
+      '<script lang="ts">',
+      "import { LOG as report } from 'logline';",
+      `export function ${name}(count: number) {`,
+      '  report("hello", count);',
+      '  report(`total ${count}`, count);',
+      '}',
+      '</script>',
+    ].join('\n');
+    writeFileSync(f.id, document);
+    const output = await f.run(makeMap(f.id, 5, 2, document));
+    expect(output).toContain(`[Example.vue:5:3 ${name}] hello`);
+    expect(output).toContain(`[Example.vue:6:3 ${name}] total`);
+    expect(f.warn).not.toHaveBeenCalled();
+  });
+
   it('does not warn for erased calls or dynamic messages', async () => {
     const f = await fixture();
     await invokeHook(f.plugin.config, {}, [{ root: f.root }, { command: 'build', mode: 'production' }]);
@@ -283,14 +349,19 @@ describe('application source positions', () => {
 
   it.each([true, false])('composes a Vite production transform ending at the SFC: %s', async (complete) => {
     const f = await fixture();
+    // Both generated call locations fall inside the template, well within the file.
+    const document = [source, '<template>', '  <div>Hello</div>', '</template>'].join('\n');
+    writeFileSync(f.id, '\uFEFF' + document.replaceAll('\n', '\r\n'));
+    const logger = createLogger('silent');
+    const warn = vi.spyOn(logger, 'warn');
     const compile = vi.fn(() => ({
       code: compiled,
-      map: JSON.stringify(complete ? makeMap(f.id, 4, 0, source) : makeMap(f.id + query, 7, 4, compiled)),
+      map: JSON.stringify(complete ? makeMap(f.id, 4, 0, document) : makeMap(f.id + query, 7, 4, compiled)),
     }));
     const result = await viteBuild({
       root: f.root,
       configFile: false,
-      logLevel: 'silent',
+      customLogger: logger,
       plugins: [
         { name: 'fixture-compiler', enforce: 'pre', transform: (_, id) => (id === f.id ? compile() : undefined) },
         loglineVitePlugin(),
@@ -305,7 +376,11 @@ describe('application source positions', () => {
     });
     const output = (Array.isArray(result) ? result : [result]).flatMap((r) => ('output' in r ? r.output : []));
     const chunk = output.find((item) => item.type === 'chunk');
-    expect(chunk?.code).toContain(complete ? '[Example.vue:4:1] hello' : '[Example.vue] hello');
+    expect.soft(chunk?.code).toContain(complete ? '[Example.vue:4:1] hello' : '[Example.vue] hello');
+    expect.soft(chunk?.code).toContain(complete ? '[Example.vue:5:1] total' : '[Example.vue] total');
+    const warnings = warn.mock.calls.filter(([message]) => message.includes('[logline] Original source locations'));
+    expect.soft(warnings).toHaveLength(complete ? 0 : 1);
+    if (warnings.length) expect(warnings[0][0]).toContain('for src/Example.vue.');
     expect(output.some((item) => item.fileName.endsWith('.map'))).toBe(false);
     expect(compile).toHaveBeenCalledTimes(1);
   });

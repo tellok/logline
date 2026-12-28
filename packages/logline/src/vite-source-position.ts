@@ -2,9 +2,17 @@ import { readFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Position, SourceMapConsumer } from 'source-map-js';
+import type { LogLevelName } from './core/constants';
+
+export interface SourceCall {
+  level: LogLevelName;
+  message: readonly string[];
+  functionName?: string;
+}
 
 interface LocatedPosition extends Position {
   file: string;
+  functionName?: string;
 }
 
 /** source-map-js can first encounter malformed VLQ segments during lookup. */
@@ -51,8 +59,29 @@ function sourceFile(source: string, moduleFile: string, root: string): string | 
   return candidate;
 }
 
-/** Verify each mapped span against its named source, reading a terminal file at most once per transform. */
-export function applicationPositions(id: string, code: string, root: string, consumer?: SourceMapConsumer) {
+/** Keep offsets in the original document, including inline and multiline script tags. */
+function* scripts(file: string, text: string) {
+  if (!/\.vue$/i.test(file)) {
+    yield { code: text, offset: 0 };
+    return;
+  }
+  // Skip comments and non-script blocks. A quoted attribute may contain a '>' (e.g. a TS generic).
+  const blocks = /<!--[\s\S]*?-->|<([\w.-]+)(?=[\s>])(?:[^>"']|"[^"]*"|'[^']*')*>([\s\S]*?)<\/\1\s*>/dgi;
+  for (const block of text.matchAll(blocks)) {
+    if (block[1]?.toLowerCase() === 'script' && block.indices) {
+      yield { code: block[2], offset: block.indices[2][0] };
+    }
+  }
+}
+
+/** Verify mapped calls against their named source, reading and parsing each file once per transform. */
+export function applicationPositions(
+  id: string,
+  code: string,
+  root: string,
+  consumer: SourceMapConsumer | undefined,
+  collectCalls: (code: string, file: string) => ReadonlyMap<number, SourceCall>,
+) {
   const [inputFile] = id.split(/[?#]/, 1);
   const moduleFile = isAbsolute(inputFile) ? resolve(inputFile) : inputFile;
   const originals = new Map<string, string[] | undefined>();
@@ -60,7 +89,7 @@ export function applicationPositions(id: string, code: string, root: string, con
     if (!originals.has(file)) {
       let lines: string[] | undefined;
       try {
-        lines = linesOf(readFileSync(file, 'utf8'));
+        lines = linesOf(withoutBom(readFileSync(file, 'utf8')));
       } catch {
         // Framework and virtual module IDs do not necessarily have a file on disk.
       }
@@ -69,8 +98,19 @@ export function applicationPositions(id: string, code: string, root: string, con
     return originals.get(file);
   }
   const moduleLines = !id.includes('\0') && isAbsolute(moduleFile) ? original(moduleFile) : undefined;
-  const direct =
-    moduleLines && inputFile === id && withoutBom(moduleLines.join('\n')) === withoutBom(linesOf(code).join('\n'));
+  const direct = moduleLines && inputFile === id && moduleLines.join('\n') === withoutBom(linesOf(code).join('\n'));
+
+  const indexes = new Map<string, Map<number, SourceCall>>();
+  function sourceCalls(file: string, disk: string[]) {
+    const cached = indexes.get(file);
+    if (cached) return cached;
+    const calls = new Map<number, SourceCall>();
+    for (const script of scripts(file, disk.join('\n'))) {
+      for (const [start, call] of collectCalls(script.code, file)) calls.set(script.offset + start, call);
+    }
+    indexes.set(file, calls);
+    return calls;
+  }
 
   function readTerminal(source: string) {
     const file = sourceFile(source, moduleFile, root);
@@ -83,46 +123,46 @@ export function applicationPositions(id: string, code: string, root: string, con
     const disk = original(file);
     if (!disk) return;
     const content = consumer?.sourceContentFor(source, true);
-    const mappedLines = content ? linesOf(content) : undefined;
+    const mappedLines = content ? linesOf(withoutBom(content)) : undefined;
+    if (!mappedLines && /[?#]/.test(source)) return;
     // A virtual script whose generated JS happens to repeat a source line is still an intermediate.
     // A line-preserving preprocessor can edit other blocks while retaining the component's script boundary.
     if (mappedLines && /\.vue$/i.test(file)) {
       const scriptTag = /^\s*<script\b/i;
-      const sameDocument =
-        mappedLines.length === disk.length &&
-        mappedLines.every((line, i) => (i === 0 ? withoutBom(line) === withoutBom(disk[0]) : line === disk[i]));
+      const sameDocument = mappedLines.length === disk.length && mappedLines.every((line, i) => line === disk[i]);
       if (!sameDocument && !mappedLines.some((line, i) => scriptTag.test(line) && scriptTag.test(disk[i] ?? '')))
         return;
     }
-    return { file, disk, mappedLines };
+    const offsets = [0];
+    for (const line of disk) offsets.push(offsets[offsets.length - 1] + line.length + 1);
+    return { file, disk, mappedLines, offsets, hasBom: content?.startsWith('\uFEFF'), calls: sourceCalls(file, disk) };
   }
   const terminals = new Map<string, ReturnType<typeof readTerminal>>();
-  return (point: Position, spelling: string, requireSpelling = false): LocatedPosition | undefined => {
+  return (point: Position, call: SourceCall): LocatedPosition | undefined => {
     const mapped = mappedPosition(consumer, point);
-    if (mapped) {
-      if (!terminals.has(mapped.source)) terminals.set(mapped.source, readTerminal(mapped.source));
-      const terminal = terminals.get(mapped.source);
-      const raw = terminal?.disk[mapped.line - 1];
-      if (terminal && raw !== undefined) {
-        const first = mapped.line === 1;
-        const line = first ? withoutBom(raw) : raw;
-        const embedded = terminal.mappedLines?.[mapped.line - 1];
-        const column = mapped.column - (first && embedded?.startsWith('\uFEFF') && mapped.column > 0 ? 1 : 0);
-        const sameSpelling = Boolean(spelling) && line.startsWith(spelling, column);
-        const confirmed = terminal.mappedLines
-          ? embedded !== undefined && (first ? withoutBom(embedded) : embedded) === line
-          : !/[?#]/.test(mapped.source) && sameSpelling;
-        // A sparse map may point Vue's synthesized setup method at the SFC's setup attribute.
-        const onScriptTag =
-          requireSpelling && /\.vue$/i.test(terminal.file) && /^\s*<script\b[^>]*$/i.test(line.slice(0, column));
-        if (column >= 0 && column < line.length && confirmed && (!requireSpelling || (sameSpelling && !onScriptTag)))
-          return { file: terminal.file, line: mapped.line, column };
-      }
-    }
-    if (direct) {
+    // An unchanged file can itself be compiled JS with a map to a different source.
+    if (direct && (!mapped || sourceFile(mapped.source, moduleFile, root) === moduleFile)) {
       const column = point.column - (point.line === 1 && code.startsWith('\uFEFF') && point.column > 0 ? 1 : 0);
-      return { file: moduleFile, line: point.line, column };
+      return { file: moduleFile, line: point.line, column, functionName: call.functionName };
     }
-    return undefined;
+    if (!mapped) return;
+    if (!terminals.has(mapped.source)) terminals.set(mapped.source, readTerminal(mapped.source));
+    const terminal = terminals.get(mapped.source);
+    if (!terminal) return;
+    const index = mapped.line - 1;
+    const line = terminal.disk[index];
+    const column = mapped.column - (index === 0 && terminal.hasBom && mapped.column > 0 ? 1 : 0);
+    if (line === undefined || column >= line.length || (terminal.mappedLines && terminal.mappedLines[index] !== line))
+      return;
+    // Vite can supply the entire SFC as sourcesContent even when its coordinates still address generated JS.
+    const original = terminal.calls.get(terminal.offsets[index] + column);
+    if (
+      !original ||
+      original.level !== call.level ||
+      original.message.length !== call.message.length ||
+      !original.message.every((part, i) => part === call.message[i])
+    )
+      return;
+    return { file: terminal.file, line: mapped.line, column, functionName: original.functionName };
   };
 }
